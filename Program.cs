@@ -4,6 +4,8 @@ using MessagingServer.Services;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton<ConnectionManager>();
+builder.Services.AddSingleton<IMessageCommandHandler, ConnectCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, SendMessageCommandHandler>();
 builder.Services.AddSingleton<MessageHandler>();
 builder.Services.AddTransient<WebSocketEndpoint>();
 
