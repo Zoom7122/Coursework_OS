@@ -1,7 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Broadcasts a text message from the current client to all registered users.
@@ -22,13 +23,13 @@ public sealed class BroadcastMessageCommandHandler(ConnectionManager connections
     {
         if (!connections.TryGetUsername(socket, out var sender))
         {
-            await SendErrorAsync(socket, "Connect before sending messages.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before sending messages.", cancellationToken);
             return;
         }
 
         if (request.Content is null)
         {
-            await SendErrorAsync(socket, "Content is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.ContentRequired, "Content is required.", cancellationToken);
             return;
         }
 
@@ -41,7 +42,8 @@ public sealed class BroadcastMessageCommandHandler(ConnectionManager connections
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 }

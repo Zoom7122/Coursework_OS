@@ -1,6 +1,7 @@
 using System.Net.WebSockets;
 using System.Text.Json;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services.CommandHandlers;
 
 namespace MessagingServer.Services;
 
@@ -46,20 +47,20 @@ public sealed class MessageHandler
         }
         catch (JsonException)
         {
-            await SendErrorAsync(socket, "Invalid JSON.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidJson, "Invalid JSON.", cancellationToken);
             return;
         }
 
         if (request is null)
         {
-            await SendErrorAsync(socket, "Invalid JSON.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidJson, "Invalid JSON.", cancellationToken);
             return;
         }
 
         var commandType = request.Type?.Trim().ToUpperInvariant();
         if (commandType is null || !_commandHandlers.TryGetValue(commandType, out var handler))
         {
-            await SendErrorAsync(socket, "Unknown command.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.UnknownCommand, "Unknown command.", cancellationToken);
             return;
         }
 
@@ -71,7 +72,8 @@ public sealed class MessageHandler
     /// </summary>
     public Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        _connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        _connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 }

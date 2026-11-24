@@ -1,7 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Forwards a text message from the current client to a named recipient.
@@ -22,27 +23,27 @@ public sealed class SendMessageCommandHandler(ConnectionManager connections)
     {
         if (!connections.TryGetUsername(socket, out var sender))
         {
-            await SendErrorAsync(socket, "Connect before sending messages.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before sending messages.", cancellationToken);
             return;
         }
 
         var recipient = request.Recipient?.Trim();
         if (string.IsNullOrWhiteSpace(recipient))
         {
-            await SendErrorAsync(socket, "Recipient is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.RecipientRequired, "Recipient is required.", cancellationToken);
             return;
         }
 
         if (request.Content is null)
         {
-            await SendErrorAsync(socket, "Content is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.ContentRequired, "Content is required.", cancellationToken);
             return;
         }
 
         var message = new NewMessageResponse(sender, request.Content);
         if (!await connections.SendToUserAsync(recipient, message, cancellationToken))
         {
-            await SendErrorAsync(socket, "User not found.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.UserNotFound, "User not found.", cancellationToken);
         }
     }
 
@@ -51,7 +52,8 @@ public sealed class SendMessageCommandHandler(ConnectionManager connections)
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 }

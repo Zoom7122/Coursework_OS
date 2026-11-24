@@ -1,7 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Registers a username for the current WebSocket connection.
@@ -25,26 +26,26 @@ public sealed class ConnectCommandHandler(
         var username = request.Username?.Trim();
         if (string.IsNullOrWhiteSpace(username))
         {
-            await SendErrorAsync(socket, "Username is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.UsernameRequired, "Username is required.", cancellationToken);
             return;
         }
 
         if (string.IsNullOrEmpty(request.Password))
         {
-            await SendErrorAsync(socket, "Password is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.PasswordRequired, "Password is required.", cancellationToken);
             return;
         }
 
         if (!users.ValidateCredentials(username, request.Password))
         {
-            await SendErrorAsync(socket, "Invalid username or password.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidCredentials, "Invalid username or password.", cancellationToken);
             await CloseRejectedConnectionAsync(socket, cancellationToken);
             return;
         }
 
-        if (!connections.TryRegister(username, socket, out var error))
+        if (!connections.TryRegister(username, socket, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, error, cancellationToken);
+            await SendErrorAsync(socket, errorCode, error, cancellationToken);
             return;
         }
 
@@ -59,9 +60,10 @@ public sealed class ConnectCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 
     /// <summary>
     /// Closes the WebSocket after the server rejects the supplied credentials.

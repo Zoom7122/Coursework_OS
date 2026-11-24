@@ -1,7 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Forwards a text message to the active members of a group.
@@ -23,20 +24,26 @@ public sealed class SendGroupMessageCommandHandler(
     {
         if (!connections.TryGetUsername(socket, out var sender))
         {
-            await SendErrorAsync(socket, "Connect before sending messages.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before sending messages.", cancellationToken);
             return;
         }
 
         var groupName = request.GroupName?.Trim();
-        if (string.IsNullOrWhiteSpace(groupName) || request.Content is null)
+        if (string.IsNullOrWhiteSpace(groupName))
         {
-            await SendErrorAsync(socket, "Group name and content are required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
             return;
         }
 
-        if (!groups.TryGetMembers(groupName, sender, out var members, out var error))
+        if (request.Content is null)
         {
-            await SendErrorAsync(socket, error, cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.ContentRequired, "Content is required.", cancellationToken);
+            return;
+        }
+
+        if (!groups.TryGetMembers(groupName, sender, out var members, out var errorCode, out var error))
+        {
+            await SendErrorAsync(socket, errorCode, error, cancellationToken);
             return;
         }
 
@@ -68,7 +75,8 @@ public sealed class SendGroupMessageCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 }

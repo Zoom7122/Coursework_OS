@@ -1,7 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Removes the connected user from a group.
@@ -23,20 +24,20 @@ public sealed class LeaveGroupCommandHandler(
     {
         if (!connections.TryGetUsername(socket, out var username))
         {
-            await SendErrorAsync(socket, "Connect before managing groups.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before managing groups.", cancellationToken);
             return;
         }
 
         var groupName = request.GroupName?.Trim();
         if (string.IsNullOrWhiteSpace(groupName))
         {
-            await SendErrorAsync(socket, "Group name is required.", cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
             return;
         }
 
-        if (!groups.TryLeaveGroup(groupName, username, out var error))
+        if (!groups.TryLeaveGroup(groupName, username, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, error, cancellationToken);
+            await SendErrorAsync(socket, errorCode, error, cancellationToken);
             return;
         }
 
@@ -51,7 +52,8 @@ public sealed class LeaveGroupCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
 }

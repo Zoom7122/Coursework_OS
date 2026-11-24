@@ -1,5 +1,6 @@
 using MessagingServer.Endpoints;
 using MessagingServer.Services;
+using MessagingServer.Services.CommandHandlers;
 
 var builder = WebApplication.CreateBuilder(args);
 

@@ -1,7 +1,7 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
 
-namespace MessagingServer.Services;
+namespace MessagingServer.Services.CommandHandlers;
 
 /// <summary>
 /// Handles one command from the WebSocket messaging protocol.

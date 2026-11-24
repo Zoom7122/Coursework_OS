@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using MessagingServer.Models.Protocols;
 
 namespace MessagingServer.Services;
 
@@ -19,29 +20,37 @@ public sealed class ConnectionManager
     /// <summary>
     /// Registers a username for a socket if both are not already registered.
     /// </summary>
-    public bool TryRegister(string username, WebSocket socket, out string error)
+    public bool TryRegister(
+        string username,
+        WebSocket socket,
+        out string errorCode,
+        out string error)
     {
         lock (_registrationLock)
         {
             if (_usernamesBySocket.ContainsKey(socket))
             {
+                errorCode = ProtocolErrorCodes.ConnectionAlreadyRegistered;
                 error = "This connection is already registered.";
                 return false;
             }
 
             if (!_usernamesBySocket.TryAdd(socket, username))
             {
+                errorCode = ProtocolErrorCodes.ConnectionAlreadyRegistered;
                 error = "This connection is already registered.";
                 return false;
             }
 
             if (_connections.TryAdd(username, socket))
             {
+                errorCode = string.Empty;
                 error = string.Empty;
                 return true;
             }
 
             _usernamesBySocket.TryRemove(socket, out _);
+            errorCode = ProtocolErrorCodes.UsernameTaken;
             error = "Username is already taken.";
             return false;
         }

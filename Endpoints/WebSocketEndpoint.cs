@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net.WebSockets;
+using MessagingServer.Models.Protocols;
 using MessagingServer.Services;
 
 namespace MessagingServer.Endpoints;
@@ -79,13 +80,21 @@ public sealed class WebSocketEndpoint
 
             if (incoming.TooLarge)
             {
-                await _messageHandler.SendErrorAsync(socket, "Message is too large.", cancellationToken);
+                await _messageHandler.SendErrorAsync(
+                    socket,
+                    ProtocolErrorCodes.MessageTooLarge,
+                    "Message is too large.",
+                    cancellationToken);
                 continue;
             }
 
             if (incoming.MessageType != WebSocketMessageType.Text)
             {
-                await _messageHandler.SendErrorAsync(socket, "Only text messages are supported.", cancellationToken);
+                await _messageHandler.SendErrorAsync(
+                    socket,
+                    ProtocolErrorCodes.UnsupportedMessageType,
+                    "Only text messages are supported.",
+                    cancellationToken);
                 continue;
             }
 
