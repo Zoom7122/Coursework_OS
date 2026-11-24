@@ -1,6 +1,6 @@
 using System.Net.WebSockets;
 using System.Text.Json;
-using MessagingServer.Models;
+using MessagingServer.Models.Protocols;
 
 namespace MessagingServer.Services;
 

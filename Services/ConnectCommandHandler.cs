@@ -1,12 +1,14 @@
 using System.Net.WebSockets;
-using MessagingServer.Models;
+using MessagingServer.Models.Protocols;
 
 namespace MessagingServer.Services;
 
 /// <summary>
 /// Registers a username for the current WebSocket connection.
 /// </summary>
-public sealed class ConnectCommandHandler(ConnectionManager connections)
+public sealed class ConnectCommandHandler(
+    ConnectionManager connections,
+    InMemoryUserStore users)
     : IMessageCommandHandler
 {
     /// <inheritdoc />
@@ -24,6 +26,19 @@ public sealed class ConnectCommandHandler(ConnectionManager connections)
         if (string.IsNullOrWhiteSpace(username))
         {
             await SendErrorAsync(socket, "Username is required.", cancellationToken);
+            return;
+        }
+
+        if (string.IsNullOrEmpty(request.Password))
+        {
+            await SendErrorAsync(socket, "Password is required.", cancellationToken);
+            return;
+        }
+
+        if (!users.ValidateCredentials(username, request.Password))
+        {
+            await SendErrorAsync(socket, "Invalid username or password.", cancellationToken);
+            await CloseRejectedConnectionAsync(socket, cancellationToken);
             return;
         }
 
@@ -47,4 +62,29 @@ public sealed class ConnectCommandHandler(ConnectionManager connections)
         string message,
         CancellationToken cancellationToken) =>
         connections.SendJsonAsync(socket, new ErrorResponse(message), cancellationToken);
+
+    /// <summary>
+    /// Closes the WebSocket after the server rejects the supplied credentials.
+    /// </summary>
+    private static async Task CloseRejectedConnectionAsync(
+        WebSocket socket,
+        CancellationToken cancellationToken)
+    {
+        if (socket.State != WebSocketState.Open)
+        {
+            return;
+        }
+
+        try
+        {
+            await socket.CloseAsync(
+                WebSocketCloseStatus.PolicyViolation,
+                "Invalid credentials.",
+                cancellationToken);
+        }
+        catch (WebSocketException)
+        {
+            // The client may have closed the WebSocket while the rejection was sent.
+        }
+    }
 }

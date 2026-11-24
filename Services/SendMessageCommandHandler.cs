@@ -1,5 +1,5 @@
 using System.Net.WebSockets;
-using MessagingServer.Models;
+using MessagingServer.Models.Protocols;
 
 namespace MessagingServer.Services;
 

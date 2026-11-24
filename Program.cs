@@ -3,9 +3,16 @@ using MessagingServer.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.Services.AddSingleton(new InMemoryUserStore());
 builder.Services.AddSingleton<ConnectionManager>();
+builder.Services.AddSingleton<GroupManager>();
 builder.Services.AddSingleton<IMessageCommandHandler, ConnectCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, SendMessageCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, BroadcastMessageCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, CreateGroupCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, JoinGroupCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, LeaveGroupCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, SendGroupMessageCommandHandler>();
 builder.Services.AddSingleton<MessageHandler>();
 builder.Services.AddTransient<WebSocketEndpoint>();
 

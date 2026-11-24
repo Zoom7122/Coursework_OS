@@ -1,4 +1,4 @@
-namespace MessagingServer.Models;
+namespace MessagingServer.Models.Protocols;
 
 /// <summary>
 /// Represents a successful connection registration response.

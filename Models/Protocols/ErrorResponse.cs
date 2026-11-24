@@ -1,4 +1,4 @@
-namespace MessagingServer.Models;
+namespace MessagingServer.Models.Protocols;
 
 /// <summary>
 /// Represents an error returned by the WebSocket protocol.

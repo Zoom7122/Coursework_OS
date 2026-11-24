@@ -119,4 +119,15 @@ public sealed class ConnectionManager
         return TryGetConnection(username, out var socket)
             && await SendJsonAsync(socket, response, cancellationToken);
     }
+
+    /// <summary>
+    /// Sends a JSON response to every currently registered WebSocket connection.
+    /// </summary>
+    public async Task SendToAllAsync(object response, CancellationToken cancellationToken)
+    {
+        foreach (var socket in _connections.Values)
+        {
+            await SendJsonAsync(socket, response, cancellationToken);
+        }
+    }
 }
