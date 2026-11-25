@@ -4,6 +4,8 @@
 .vs/
 *.user
 *.suo
+/logs/
+*.log
 
 # Vue and Vite generated files
 client/node_modules/

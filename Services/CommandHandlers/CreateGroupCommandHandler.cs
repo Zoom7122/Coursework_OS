@@ -9,7 +9,8 @@ namespace MessagingServer.Services.CommandHandlers;
 /// </summary>
 public sealed class CreateGroupCommandHandler(
     ConnectionManager connections,
-    GroupManager groups) : IMessageCommandHandler
+    GroupManager groups,
+    UserActionLogger actionLogger) : IMessageCommandHandler
 {
     /// <inheritdoc />
     public string CommandType => "CREATE_GROUP";
@@ -22,28 +23,35 @@ public sealed class CreateGroupCommandHandler(
         ProtocolRequest request,
         CancellationToken cancellationToken)
     {
-        if (!connections.TryGetUsername(socket, out var username))
+        var isConnected = connections.TryGetUsername(socket, out var username);
+        await actionLogger.LogCommandAsync(
+            isConnected ? username : "unauthenticated",
+            CommandType,
+            request,
+            cancellationToken);
+
+        if (!isConnected)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before managing groups.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.NotConnected, "Connect before managing groups.", cancellationToken);
             return;
         }
 
-        var groupName = request.GroupName?.Trim();
+        var groupName = request.Payload.GroupName?.Trim();
         if (string.IsNullOrWhiteSpace(groupName))
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
             return;
         }
 
         if (!groups.TryCreateGroup(groupName, username, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, errorCode, error, cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
         await connections.SendJsonAsync(
             socket,
-            new GroupMembershipResponse("GROUP_CREATED", groupName),
+            new ProtocolEnvelope("GROUP_CREATED", request.RequestId, new GroupMembershipResponse(groupName)),
             cancellationToken);
     }
 
@@ -52,8 +60,9 @@ public sealed class CreateGroupCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        Guid requestId,
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
+        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 }

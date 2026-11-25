@@ -17,18 +17,21 @@ public sealed class MessageHandler
 
     private readonly IReadOnlyDictionary<string, IMessageCommandHandler> _commandHandlers;
     private readonly ConnectionManager _connections;
+    private readonly UserActionLogger _actionLogger;
 
     /// <summary>
     /// Creates a dispatcher from all command handlers registered in dependency injection.
     /// </summary>
     public MessageHandler(
         IEnumerable<IMessageCommandHandler> commandHandlers,
-        ConnectionManager connections)
+        ConnectionManager connections,
+        UserActionLogger actionLogger)
     {
         _commandHandlers = commandHandlers.ToDictionary(
             handler => handler.CommandType,
             StringComparer.Ordinal);
         _connections = connections;
+        _actionLogger = actionLogger;
     }
 
     /// <summary>
@@ -39,28 +42,72 @@ public sealed class MessageHandler
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
     {
-        ProtocolRequest? request;
-
+        JsonDocument document;
         try
         {
-            request = JsonSerializer.Deserialize<ProtocolRequest>(payload.Span, JsonOptions);
+            document = JsonDocument.Parse(payload);
         }
         catch (JsonException)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidJson, "Invalid JSON.", cancellationToken);
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidJson, "Invalid JSON.", null, cancellationToken);
             return;
         }
 
-        if (request is null)
+        using (document)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidJson, "Invalid JSON.", cancellationToken);
+            await HandleDocumentAsync(socket, document.RootElement, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Validates a parsed envelope before dispatching the requested command.
+    /// </summary>
+    private async Task HandleDocumentAsync(WebSocket socket, JsonElement root, CancellationToken cancellationToken)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A message object is required.", null, cancellationToken);
             return;
         }
 
-        var commandType = request.Type?.Trim().ToUpperInvariant();
-        if (commandType is null || !_commandHandlers.TryGetValue(commandType, out var handler))
+        var requestId = ReadRequestId(root);
+        if (requestId is null)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.UnknownCommand, "Unknown command.", cancellationToken);
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidRequestId, "A valid requestId is required.", null, cancellationToken);
+            return;
+        }
+
+        ProtocolRequest? request;
+        try
+        {
+            request = root.Deserialize<ProtocolRequest>(JsonOptions);
+        }
+        catch (JsonException)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "Invalid message envelope.", requestId, cancellationToken);
+            return;
+        }
+
+        if (request is null || request.Payload is null || string.IsNullOrWhiteSpace(request.Type))
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A type and object payload are required.", requestId, cancellationToken);
+            return;
+        }
+
+        if (request.Version != ProtocolEnvelope.CurrentVersion)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.UnsupportedVersion, "Unsupported protocol version.", request.RequestId, cancellationToken);
+            return;
+        }
+
+        var commandType = request.Type.Trim().ToUpperInvariant();
+        if (!_commandHandlers.TryGetValue(commandType, out var handler))
+        {
+            await _actionLogger.LogAsync(
+                GetUsernameOrDefault(socket),
+                new { type = "UNKNOWN_COMMAND", receivedType = request.Type },
+                cancellationToken);
+            await SendErrorAsync(socket, ProtocolErrorCodes.UnknownCommand, "Unknown command.", cancellationToken, request.RequestId);
             return;
         }
 
@@ -74,6 +121,45 @@ public sealed class MessageHandler
         WebSocket socket,
         string code,
         string message,
-        CancellationToken cancellationToken) =>
-        _connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
+        CancellationToken cancellationToken,
+        Guid? requestId = null) =>
+        _connections.SendJsonAsync(
+            socket,
+            new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)),
+            cancellationToken);
+
+    /// <summary>
+    /// Logs invalid input without its contents and sends a correlated protocol error.
+    /// </summary>
+    private async Task LogAndSendErrorAsync(
+        WebSocket socket, string code, string message, Guid? requestId, CancellationToken cancellationToken)
+    {
+        await _actionLogger.LogAsync(GetUsernameOrDefault(socket), new { type = code }, cancellationToken);
+        await SendErrorAsync(socket, code, message, cancellationToken, requestId);
+    }
+
+    /// <summary>
+    /// Recovers a valid request identifier even when another envelope field is malformed.
+    /// </summary>
+    private static Guid? ReadRequestId(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+
+        Guid? requestId = null;
+        foreach (var property in root.EnumerateObject())
+        {
+            if (!property.Name.Equals("requestId", StringComparison.OrdinalIgnoreCase)) continue;
+            requestId = property.Value.ValueKind == JsonValueKind.String
+                && Guid.TryParse(property.Value.GetString(), out var value)
+                && value != Guid.Empty ? value : null;
+        }
+
+        return requestId;
+    }
+
+    /// <summary>
+    /// Returns the authenticated username for a socket or the unauthenticated marker.
+    /// </summary>
+    private string GetUsernameOrDefault(WebSocket socket) =>
+        _connections.TryGetUsername(socket, out var username) ? username : "unauthenticated";
 }

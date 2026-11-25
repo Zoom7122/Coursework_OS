@@ -12,8 +12,9 @@ namespace MessagingServer.Services;
 public sealed class ConnectionManager
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly ConcurrentDictionary<string, WebSocket> _connections = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<WebSocket, string> _usernamesBySocket = new();
+    private readonly ConcurrentDictionary<string, ConnectedUser> _connections = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, ConnectedUser> _usersById = new();
+    private readonly ConcurrentDictionary<WebSocket, ConnectedUser> _usersBySocket = new();
     private readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> _sendLocks = new();
     private readonly object _registrationLock = new();
 
@@ -23,50 +24,63 @@ public sealed class ConnectionManager
     public bool TryRegister(
         string username,
         WebSocket socket,
+        out ConnectedUser? user,
         out string errorCode,
         out string error)
     {
         lock (_registrationLock)
         {
-            if (_usernamesBySocket.ContainsKey(socket))
+            if (_usersBySocket.ContainsKey(socket))
             {
-                errorCode = ProtocolErrorCodes.ConnectionAlreadyRegistered;
+                user = null;
+                errorCode = ProtocolErrorCodes.AlreadyConnected;
                 error = "This connection is already registered.";
                 return false;
             }
 
-            if (!_usernamesBySocket.TryAdd(socket, username))
+            if (_connections.ContainsKey(username))
             {
-                errorCode = ProtocolErrorCodes.ConnectionAlreadyRegistered;
-                error = "This connection is already registered.";
+                user = null;
+                errorCode = ProtocolErrorCodes.UsernameTaken;
+                error = "Username is already taken.";
                 return false;
             }
 
-            if (_connections.TryAdd(username, socket))
-            {
-                errorCode = string.Empty;
-                error = string.Empty;
-                return true;
-            }
-
-            _usernamesBySocket.TryRemove(socket, out _);
-            errorCode = ProtocolErrorCodes.UsernameTaken;
-            error = "Username is already taken.";
-            return false;
+            user = new ConnectedUser(Guid.NewGuid(), username, DateTime.UtcNow, socket);
+            _connections[username] = user;
+            _usersById[user.UserId] = user;
+            _usersBySocket[socket] = user;
+            errorCode = string.Empty;
+            error = string.Empty;
+            return true;
         }
     }
 
     /// <summary>
     /// Finds the username associated with a WebSocket connection.
     /// </summary>
-    public bool TryGetUsername(WebSocket socket, out string username) =>
-        _usernamesBySocket.TryGetValue(socket, out username!);
+    public bool TryGetUsername(WebSocket socket, out string username)
+    {
+        var found = _usersBySocket.TryGetValue(socket, out var user);
+        username = user?.Username!;
+        return found;
+    }
+
+    /// <summary>
+    /// Finds the registered user and session identity associated with a socket.
+    /// </summary>
+    public bool TryGetUser(WebSocket socket, out ConnectedUser user) =>
+        _usersBySocket.TryGetValue(socket, out user!);
 
     /// <summary>
     /// Finds the active WebSocket connection for a username.
     /// </summary>
-    public bool TryGetConnection(string username, out WebSocket socket) =>
-        _connections.TryGetValue(username, out socket!);
+    public bool TryGetConnection(string username, out WebSocket socket)
+    {
+        var found = _connections.TryGetValue(username, out var user);
+        socket = user?.Socket!;
+        return found;
+    }
 
     /// <summary>
     /// Removes the username and socket association when a client disconnects.
@@ -75,12 +89,13 @@ public sealed class ConnectionManager
     {
         lock (_registrationLock)
         {
-            if (!_usernamesBySocket.TryRemove(socket, out var username))
+            if (!_usersBySocket.TryRemove(socket, out var user))
             {
                 return false;
             }
 
-            _connections.TryRemove(username, out _);
+            _connections.TryRemove(user.Username, out _);
+            _usersById.TryRemove(user.UserId, out _);
             return true;
         }
     }
@@ -90,7 +105,7 @@ public sealed class ConnectionManager
     /// </summary>
     public async Task<bool> SendJsonAsync(
         WebSocket socket,
-        object response,
+        ProtocolEnvelope response,
         CancellationToken cancellationToken)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(response, JsonOptions);
@@ -118,25 +133,99 @@ public sealed class ConnectionManager
     }
 
     /// <summary>
-    /// Sends a JSON response to a named client when its connection is available.
+    /// Sends a JSON response to an active client identified by its session UUID.
     /// </summary>
     public async Task<bool> SendToUserAsync(
-        string username,
-        object response,
+        Guid userId,
+        ProtocolEnvelope response,
         CancellationToken cancellationToken)
     {
-        return TryGetConnection(username, out var socket)
-            && await SendJsonAsync(socket, response, cancellationToken);
+        return _usersById.TryGetValue(userId, out var user)
+            && await SendJsonAsync(user.Socket, response, cancellationToken);
     }
 
     /// <summary>
-    /// Sends a JSON response to every currently registered WebSocket connection.
+    /// Sends a JSON response to registered WebSocket connections except the sender.
     /// </summary>
-    public async Task SendToAllAsync(object response, CancellationToken cancellationToken)
+    public async Task SendToAllExceptAsync(WebSocket sender, ProtocolEnvelope response, CancellationToken cancellationToken)
     {
-        foreach (var socket in _connections.Values)
+        foreach (var user in _connections.Values)
         {
-            await SendJsonAsync(socket, response, cancellationToken);
+            if (user.Socket != sender) await SendJsonAsync(user.Socket, response, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Initiates a close while allowing the existing receive operation to finish the handshake.
+    /// </summary>
+    public async Task StartCloseAsync(
+        WebSocket socket, WebSocketCloseStatus status, string description, CancellationToken cancellationToken)
+    {
+        RemoveConnection(socket);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var sendLock = _sendLocks.GetValue(socket, static _ => new SemaphoreSlim(1, 1));
+        var locked = false;
+        try
+        {
+            await sendLock.WaitAsync(timeout.Token);
+            locked = true;
+            if (socket.State == WebSocketState.Open)
+                await socket.CloseOutputAsync(status, description, timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            socket.Abort();
+        }
+        catch (WebSocketException)
+        {
+            socket.Abort();
+        }
+        finally
+        {
+            if (locked) sendLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Unregisters a socket and completes its close handshake without overlapping sends.
+    /// </summary>
+    public async Task CloseAsync(
+        WebSocket socket,
+        WebSocketCloseStatus status,
+        string description,
+        CancellationToken cancellationToken)
+    {
+        RemoveConnection(socket);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var sendLock = _sendLocks.GetValue(socket, static _ => new SemaphoreSlim(1, 1));
+        var locked = false;
+
+        try
+        {
+            await sendLock.WaitAsync(timeout.Token);
+            locked = true;
+            if (socket.State == WebSocketState.Open)
+            {
+                await socket.CloseAsync(status, description, timeout.Token);
+            }
+            else if (socket.State == WebSocketState.CloseReceived)
+            {
+                await socket.CloseOutputAsync(status, description, timeout.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            socket.Abort();
+        }
+        catch (WebSocketException)
+        {
+            socket.Abort();
+        }
+        finally
+        {
+            if (locked) sendLock.Release();
         }
     }
 }

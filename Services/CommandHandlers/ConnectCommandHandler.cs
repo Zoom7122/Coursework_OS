@@ -9,7 +9,8 @@ namespace MessagingServer.Services.CommandHandlers;
 /// </summary>
 public sealed class ConnectCommandHandler(
     ConnectionManager connections,
-    InMemoryUserStore users)
+    InMemoryUserStore users,
+    UserActionLogger actionLogger)
     : IMessageCommandHandler
 {
     /// <inheritdoc />
@@ -23,35 +24,52 @@ public sealed class ConnectCommandHandler(
         ProtocolRequest request,
         CancellationToken cancellationToken)
     {
-        var username = request.Username?.Trim();
+        var username = request.Payload.Username?.Trim();
+        var alreadyConnected = connections.TryGetUsername(socket, out var connectedUsername);
+        var actor = alreadyConnected
+            ? connectedUsername
+            : string.IsNullOrWhiteSpace(username) ? "unauthenticated" : username;
+        await actionLogger.LogCommandAsync(actor, CommandType, request, cancellationToken);
+
+        if (alreadyConnected)
+        {
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.AlreadyConnected, "This connection is already registered.", cancellationToken);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(username))
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.UsernameRequired, "Username is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidUsername, "Username is required.", cancellationToken);
             return;
         }
 
-        if (string.IsNullOrEmpty(request.Password))
+        if (string.IsNullOrEmpty(request.Payload.Password))
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.PasswordRequired, "Password is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.PasswordRequired, "Password is required.", cancellationToken);
             return;
         }
 
-        if (!users.ValidateCredentials(username, request.Password))
+        if (!users.ValidateCredentials(username, request.Payload.Password))
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.InvalidCredentials, "Invalid username or password.", cancellationToken);
-            await CloseRejectedConnectionAsync(socket, cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidCredentials, "Invalid username or password.", cancellationToken);
+            await connections.CloseAsync(socket, WebSocketCloseStatus.PolicyViolation, "Invalid credentials.", cancellationToken);
             return;
         }
 
-        if (!connections.TryRegister(username, socket, out var errorCode, out var error))
+        if (!connections.TryRegister(username, socket, out var user, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, errorCode, error, cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
         await connections.SendJsonAsync(
             socket,
-            new ConnectOkResponse(),
+            new ProtocolEnvelope("CONNECT_ACK", request.RequestId, new
+            {
+                userId = user!.UserId,
+                username = user.Username,
+                connectedAt = user.ConnectedAt
+            }),
             cancellationToken);
     }
 
@@ -60,33 +78,10 @@ public sealed class ConnectCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        Guid requestId,
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
+        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 
-    /// <summary>
-    /// Closes the WebSocket after the server rejects the supplied credentials.
-    /// </summary>
-    private static async Task CloseRejectedConnectionAsync(
-        WebSocket socket,
-        CancellationToken cancellationToken)
-    {
-        if (socket.State != WebSocketState.Open)
-        {
-            return;
-        }
-
-        try
-        {
-            await socket.CloseAsync(
-                WebSocketCloseStatus.PolicyViolation,
-                "Invalid credentials.",
-                cancellationToken);
-        }
-        catch (WebSocketException)
-        {
-            // The client may have closed the WebSocket while the rejection was sent.
-        }
-    }
 }

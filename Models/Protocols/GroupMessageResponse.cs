@@ -6,11 +6,6 @@ namespace MessagingServer.Models.Protocols;
 public sealed class GroupMessageResponse(string sender, string groupName, string content)
 {
     /// <summary>
-    /// Gets the response type understood by protocol clients.
-    /// </summary>
-    public string Type => "GROUP_MESSAGE";
-
-    /// <summary>
     /// Gets the username of the connected sender.
     /// </summary>
     public string Sender { get; } = sender;

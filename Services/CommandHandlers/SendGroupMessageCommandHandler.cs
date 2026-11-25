@@ -9,7 +9,8 @@ namespace MessagingServer.Services.CommandHandlers;
 /// </summary>
 public sealed class SendGroupMessageCommandHandler(
     ConnectionManager connections,
-    GroupManager groups) : IMessageCommandHandler
+    GroupManager groups,
+    UserActionLogger actionLogger) : IMessageCommandHandler
 {
     /// <inheritdoc />
     public string CommandType => "SEND_GROUP_MESSAGE";
@@ -22,34 +23,41 @@ public sealed class SendGroupMessageCommandHandler(
         ProtocolRequest request,
         CancellationToken cancellationToken)
     {
-        if (!connections.TryGetUsername(socket, out var sender))
+        var isConnected = connections.TryGetUsername(socket, out var sender);
+        await actionLogger.LogCommandAsync(
+            isConnected ? sender : "unauthenticated",
+            CommandType,
+            request,
+            cancellationToken);
+
+        if (!isConnected)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.NotConnected, "Connect before sending messages.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.NotConnected, "Connect before sending messages.", cancellationToken);
             return;
         }
 
-        var groupName = request.GroupName?.Trim();
+        var groupName = request.Payload.GroupName?.Trim();
         if (string.IsNullOrWhiteSpace(groupName))
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
             return;
         }
 
-        if (request.Content is null)
+        if (request.Payload.Content is null)
         {
-            await SendErrorAsync(socket, ProtocolErrorCodes.ContentRequired, "Content is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.ContentRequired, "Content is required.", cancellationToken);
             return;
         }
 
         if (!groups.TryGetMembers(groupName, sender, out var members, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, errorCode, error, cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
         await SendToMembersAsync(
             members,
-            new GroupMessageResponse(sender, groupName, request.Content),
+            new ProtocolEnvelope("GROUP_MESSAGE", null, new GroupMessageResponse(sender, groupName, request.Payload.Content)),
             cancellationToken);
     }
 
@@ -58,7 +66,7 @@ public sealed class SendGroupMessageCommandHandler(
     /// </summary>
     private async Task SendToMembersAsync(
         IReadOnlyList<string> members,
-        GroupMessageResponse message,
+        ProtocolEnvelope message,
         CancellationToken cancellationToken)
     {
         foreach (var member in members)
@@ -75,8 +83,9 @@ public sealed class SendGroupMessageCommandHandler(
     /// </summary>
     private Task<bool> SendErrorAsync(
         WebSocket socket,
+        Guid requestId,
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ErrorResponse(code, message), cancellationToken);
+        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 }

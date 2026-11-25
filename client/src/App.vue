@@ -3,6 +3,7 @@ import { computed, nextTick, onUnmounted, ref } from 'vue'
 
 const wsUrl = ref(import.meta.env.VITE_WS_URL || 'ws://localhost:5000/ws')
 const username = ref('')
+const userId = ref('')
 const password = ref('')
 const recipient = ref('')
 const groupName = ref('')
@@ -15,9 +16,18 @@ const isRegistered = ref(false)
 const messages = ref([])
 const messageList = ref(null)
 let nextMessageId = 0
+let connectRequestId = null
+let pendingPingId = null
+let heartbeatInterval = null
+let heartbeatTimeout = null
+let disconnectTimeout = null
+
+const HEARTBEAT_INTERVAL_MS = 15_000
+const HEARTBEAT_TIMEOUT_MS = 10_000
+const DISCONNECT_TIMEOUT_MS = 5_000
 
 const isConnected = computed(() => isRegistered.value)
-const isConnecting = computed(() => ['connecting', 'authenticating'].includes(status.value))
+const isConnecting = computed(() => ['connecting', 'authenticating', 'disconnecting'].includes(status.value))
 const statusLabel = computed(() => {
   if (status.value === 'connected') {
     return `WebSocket установлен · ${username.value.trim()}`
@@ -27,6 +37,7 @@ const statusLabel = computed(() => {
     disconnected: 'WebSocket отключён',
     connecting: 'Подключаемся к серверу…',
     authenticating: 'WebSocket установлен · проверяем вход',
+    disconnecting: 'Отключаемся от сервера…',
     'auth-error': 'WebSocket установлен · ошибка входа',
     error: 'Ошибка WebSocket-соединения',
   }[status.value] || 'Состояние WebSocket неизвестно'
@@ -68,50 +79,83 @@ async function scrollToLatest() {
   }
 }
 
-/** Parses a server response and updates the connection or conversation state. */
-function handleServerMessage(connection, event) {
-  let response
+/** Sends a command in the common versioned envelope and returns its identifier. */
+function sendProtocolMessage(connection, type, payload = {}) {
+  const requestId = createRequestId()
+  connection.send(JSON.stringify({ version: 1, type, requestId, payload }))
+  return requestId
+}
 
+/** Creates a UUID even when the page is opened outside a secure browser context. */
+function createRequestId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID()
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+/** Stops connection checks and clears the outstanding ping, if any. */
+function stopHeartbeat() {
+  clearInterval(heartbeatInterval)
+  clearTimeout(heartbeatTimeout)
+  heartbeatInterval = null
+  heartbeatTimeout = null
+  pendingPingId = null
+}
+
+/** Sends a ping and closes the connection if its matching pong does not arrive. */
+function sendPing(connection) {
+  if (socket.value !== connection || !isRegistered.value || pendingPingId) return
   try {
-    response = JSON.parse(event.data)
+    pendingPingId = sendProtocolMessage(connection, 'PING')
+    heartbeatTimeout = setTimeout(() => {
+      if (socket.value !== connection || !pendingPingId) return
+      addSystemMessage('Сервер не ответил на проверку соединения.', 'error')
+      status.value = 'error'
+      stopHeartbeat()
+      connection.close(1000, 'Heartbeat timeout')
+    }, HEARTBEAT_TIMEOUT_MS)
   } catch {
-    addSystemMessage('Сервер прислал сообщение в неизвестном формате.', 'error')
-    return
+    addSystemMessage('Не удалось проверить соединение с сервером.', 'error')
+    status.value = 'error'
+    stopHeartbeat()
+    connection.close(1000, 'Heartbeat failed')
   }
+}
 
-  if (response.type === 'CONNECT_OK') {
-    if (socket.value !== connection) return
-    isRegistered.value = true
-    status.value = 'connected'
-    password.value = ''
-    addSystemMessage(`Вы подключились как ${username.value.trim()}.`)
-    return
-  }
+/** Starts periodic checks after the server confirms registration. */
+function startHeartbeat(connection) {
+  stopHeartbeat()
+  sendPing(connection)
+  heartbeatInterval = setInterval(() => sendPing(connection), HEARTBEAT_INTERVAL_MS)
+}
 
-  if (response.type === 'NEW_MESSAGE') {
-    const isBroadcastFromSelf = response.isBroadcast
-      && response.sender === username.value.trim()
+/** Adds a delivered personal, broadcast, or group message to the conversation. */
+function handleChatResponse(type, payload) {
+  if (type === 'NEW_MESSAGE') {
     addChatMessage({
-      kind: isBroadcastFromSelf ? 'outgoing' : 'incoming',
-      sender: response.sender || 'Неизвестный пользователь',
-      isBroadcast: Boolean(response.isBroadcast),
-      content: response.content || '',
+      kind: 'incoming',
+      sender: payload.senderUsername || 'Неизвестный пользователь',
+      isBroadcast: payload.deliveryMode === 'BROADCAST',
+      content: payload.content || '',
     })
     return
   }
 
-  if (response.type === 'GROUP_MESSAGE') {
-    addChatMessage({
-      kind: response.sender === username.value.trim() ? 'outgoing' : 'incoming',
-      sender: response.sender || 'Неизвестный пользователь',
-      groupName: response.groupName,
-      content: response.content || '',
-    })
-    return
-  }
+  addChatMessage({
+    kind: payload.sender === username.value.trim() ? 'outgoing' : 'incoming',
+    sender: payload.sender || 'Неизвестный пользователь',
+    groupName: payload.groupName,
+    content: payload.content || '',
+  })
+}
 
-  if (response.type === 'GROUP_CREATED' || response.type === 'GROUP_JOINED') {
-    const joinedGroup = response.groupName
+/** Applies a group membership confirmation from the server. */
+function handleGroupResponse(type, payload) {
+  if (type === 'GROUP_CREATED' || type === 'GROUP_JOINED') {
+    const joinedGroup = payload.groupName
     if (joinedGroup && !groups.value.includes(joinedGroup)) {
       groups.value.push(joinedGroup)
     }
@@ -119,7 +163,7 @@ function handleServerMessage(connection, event) {
       groupName.value = joinedGroup
       activeGroup.value = joinedGroup
       addSystemMessage(
-        response.type === 'GROUP_CREATED'
+        type === 'GROUP_CREATED'
           ? `Группа «${joinedGroup}» создана.`
           : `Вы вступили в группу «${joinedGroup}».`,
       )
@@ -127,25 +171,127 @@ function handleServerMessage(connection, event) {
     return
   }
 
-  if (response.type === 'GROUP_LEFT') {
-    const leftGroup = response.groupName
+  if (type === 'GROUP_LEFT') {
+    const leftGroup = payload.groupName
     groups.value = groups.value.filter(name => name !== leftGroup)
     if (activeGroup.value === leftGroup) activeGroup.value = groups.value[0] || ''
     addSystemMessage(`Вы вышли из группы «${leftGroup}».`)
     return
   }
 
-  if (response.type === 'ERROR') {
-    addSystemMessage(response.message || 'Сервер сообщил об ошибке.', 'error')
-    if (!isRegistered.value && socket.value === connection) {
-      socket.value = null
-      status.value = 'auth-error'
-      connection.close(1000, 'Registration failed')
-    }
+}
+
+/** Displays a protocol error and ends a rejected registration. */
+function handleProtocolError(connection, payload) {
+  addSystemMessage(payload.message || 'Сервер сообщил об ошибке.', 'error')
+  if (!isRegistered.value && status.value === 'authenticating') {
+    socket.value = null
+    status.value = 'auth-error'
+    connection.close(1000, 'Registration failed')
+  }
+}
+
+/** Parses a server envelope and routes its payload to the appropriate handler. */
+function handleServerMessage(connection, event) {
+  if (socket.value !== connection) return
+  let response
+  try {
+    response = JSON.parse(event.data)
+  } catch {
+    addSystemMessage('Сервер прислал сообщение в неизвестном формате.', 'error')
     return
   }
 
-  addSystemMessage('Получен неизвестный ответ сервера.', 'error')
+  if (!response || response.version !== 1 || typeof response.type !== 'string'
+    || (response.requestId !== null && typeof response.requestId !== 'string') || !response.payload
+    || typeof response.payload !== 'object' || Array.isArray(response.payload)) {
+    addSystemMessage('Сервер прислал сообщение в неизвестном формате.', 'error')
+    return
+  }
+
+  const { type, requestId, payload } = response
+  if (type === 'CONNECT_ACK' && requestId === connectRequestId && status.value === 'authenticating') {
+    if (!isValidUuid(payload.userId)) {
+      addSystemMessage('Сервер не прислал корректный ID пользователя.', 'error')
+      status.value = 'error'
+      connection.close(1000, 'Invalid registration response')
+      return
+    }
+    userId.value = payload.userId
+    isRegistered.value = true
+    status.value = 'connected'
+    password.value = ''
+    addSystemMessage(`Вы подключились как ${username.value.trim()}.`)
+    startHeartbeat(connection)
+  } else if (type === 'PONG') {
+    if (requestId === pendingPingId && payload.userReuestId === pendingPingId) {
+      clearTimeout(heartbeatTimeout)
+      heartbeatTimeout = null
+      pendingPingId = null
+    }
+  } else if (type === 'NEW_MESSAGE' || type === 'GROUP_MESSAGE') {
+    handleChatResponse(type, payload)
+  } else if (['GROUP_CREATED', 'GROUP_JOINED', 'GROUP_LEFT'].includes(type)) {
+    handleGroupResponse(type, payload)
+  } else if (type === 'ERROR') {
+    handleProtocolError(connection, payload)
+  } else {
+    addSystemMessage('Получен неизвестный ответ сервера.', 'error')
+  }
+}
+
+/** Registers the selected user after the WebSocket handshake succeeds. */
+function handleConnectionOpen(connection, cleanUsername, cleanPassword) {
+  if (socket.value !== connection) {
+    connection.close(1000, 'Connection cancelled')
+    return
+  }
+
+  status.value = 'authenticating'
+  try {
+    connectRequestId = sendProtocolMessage(connection, 'CONNECT', {
+      username: cleanUsername,
+      password: cleanPassword,
+    })
+  } catch {
+    status.value = 'error'
+    addSystemMessage('Не удалось отправить запрос на подключение.', 'error')
+    connection.close(1000, 'Registration failed')
+  }
+}
+
+/** Clears connection state and timers after the WebSocket closes. */
+function handleConnectionClose(connection) {
+  if (socket.value !== connection) return
+
+  const wasRegistered = isRegistered.value
+  stopHeartbeat()
+  clearTimeout(disconnectTimeout)
+  disconnectTimeout = null
+  connectRequestId = null
+  socket.value = null
+  isRegistered.value = false
+  userId.value = ''
+  if (status.value !== 'error') status.value = 'disconnected'
+  if (wasRegistered) {
+    groups.value = []
+    activeGroup.value = ''
+    groupName.value = ''
+    addSystemMessage('Соединение с сервером закрыто.')
+  }
+}
+
+/** Attaches the protocol and lifecycle event handlers to a WebSocket. */
+function attachConnectionHandlers(connection, cleanUsername, cleanPassword) {
+  connection.addEventListener('open', () => handleConnectionOpen(connection, cleanUsername, cleanPassword))
+  connection.addEventListener('message', event => handleServerMessage(connection, event))
+  connection.addEventListener('error', () => {
+    if (socket.value === connection) {
+      status.value = 'error'
+      addSystemMessage('Не удалось подключиться. Проверьте адрес и запущен ли сервер.', 'error')
+    }
+  })
+  connection.addEventListener('close', () => handleConnectionClose(connection))
 }
 
 /** Opens a WebSocket and registers the chosen username with the server. */
@@ -159,9 +305,7 @@ function connect() {
     return
   }
 
-  if (socket.value?.readyState === WebSocket.OPEN || socket.value?.readyState === WebSocket.CONNECTING) {
-    return
-  }
+  if (socket.value?.readyState === WebSocket.OPEN || socket.value?.readyState === WebSocket.CONNECTING) return
 
   status.value = 'connecting'
   isRegistered.value = false
@@ -169,42 +313,7 @@ function connect() {
   try {
     const connection = new WebSocket(cleanUrl)
     socket.value = connection
-
-    connection.addEventListener('open', () => {
-      if (socket.value !== connection) {
-        connection.close(1000, 'Connection cancelled')
-        return
-      }
-
-      status.value = 'authenticating'
-      connection.send(JSON.stringify({
-        type: 'CONNECT',
-        username: cleanUsername,
-        password: cleanPassword,
-      }))
-    })
-
-    connection.addEventListener('message', event => handleServerMessage(connection, event))
-    connection.addEventListener('error', () => {
-      if (socket.value === connection) {
-        status.value = 'error'
-        addSystemMessage('Не удалось подключиться. Проверьте адрес и запущен ли сервер.', 'error')
-      }
-    })
-    connection.addEventListener('close', () => {
-      if (socket.value !== connection) return
-
-      const wasRegistered = isRegistered.value
-      socket.value = null
-      isRegistered.value = false
-      if (status.value !== 'error') status.value = 'disconnected'
-      if (wasRegistered) {
-        groups.value = []
-        activeGroup.value = ''
-        groupName.value = ''
-        addSystemMessage('Соединение с сервером закрыто.')
-      }
-    })
+    attachConnectionHandlers(connection, cleanUsername, cleanPassword)
   } catch {
     socket.value = null
     status.value = 'error'
@@ -212,21 +321,27 @@ function connect() {
   }
 }
 
-/** Closes the current WebSocket connection. */
+/** Requests a graceful disconnect and waits for the server's close frame. */
 function disconnect() {
   const connection = socket.value
   if (!connection) return
 
-  socket.value = null
+  stopHeartbeat()
   isRegistered.value = false
-  status.value = 'disconnected'
+  userId.value = ''
+  status.value = 'disconnecting'
   groups.value = []
   activeGroup.value = ''
   groupName.value = ''
   addSystemMessage('Вы отключились от чата.')
 
   if (connection.readyState === WebSocket.OPEN) {
-    connection.close(1000, 'Client disconnected')
+    try {
+      sendProtocolMessage(connection, 'DISCONNECT')
+      disconnectTimeout = setTimeout(() => connection.close(1000, 'Disconnect timeout'), DISCONNECT_TIMEOUT_MS)
+    } catch {
+      connection.close(1000, 'Disconnect failed')
+    }
   }
 }
 
@@ -242,13 +357,18 @@ function sendMessage() {
   }
 
   if (!cleanRecipient || !content) return
+  if (!isValidUuid(cleanRecipient)) {
+    addSystemMessage('Укажите корректный ID получателя.', 'error')
+    return
+  }
 
   try {
-    connection.send(JSON.stringify({
-      type: 'SEND_MESSAGE',
-      recipient: cleanRecipient,
+    sendProtocolMessage(connection, 'SEND_MESSAGE', {
+      recipientId: cleanRecipient,
+      deliveryMode: 'DIRECT',
+      contentType: 'TEXT',
       content,
-    }))
+    })
     addChatMessage({
       kind: 'outgoing',
       sender: username.value.trim(),
@@ -274,14 +394,29 @@ function sendToAll() {
   if (!content) return
 
   try {
-    connection.send(JSON.stringify({
-      type: 'SEND_TO_ALL',
+    sendProtocolMessage(connection, 'SEND_MESSAGE', {
+      recipientId: null,
+      deliveryMode: 'BROADCAST',
+      contentType: 'TEXT',
       content,
-    }))
+    })
+    addChatMessage({
+      kind: 'outgoing',
+      sender: username.value.trim(),
+      isBroadcast: true,
+      content,
+    })
     draft.value = ''
   } catch {
     addSystemMessage('Сообщение не удалось отправить всем.', 'error')
   }
+}
+
+/** Checks the UUID format used for active user identifiers. */
+function isValidUuid(value) {
+  return typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+    && value !== '00000000-0000-0000-0000-000000000000'
 }
 
 /** Sends a create, join, or leave command for the entered group name. */
@@ -300,7 +435,7 @@ function sendGroupCommand(type) {
   }
 
   try {
-    connection.send(JSON.stringify({ type, groupName: cleanGroupName }))
+    sendProtocolMessage(connection, type, { groupName: cleanGroupName })
   } catch {
     addSystemMessage('Команду группы не удалось отправить.', 'error')
   }
@@ -319,11 +454,10 @@ function sendGroupMessage() {
   if (!activeGroup.value || !content) return
 
   try {
-    connection.send(JSON.stringify({
-      type: 'SEND_GROUP_MESSAGE',
+    sendProtocolMessage(connection, 'SEND_GROUP_MESSAGE', {
       groupName: activeGroup.value,
       content,
-    }))
+    })
     draft.value = ''
   } catch {
     addSystemMessage('Сообщение группе не удалось отправить.', 'error')
@@ -340,7 +474,8 @@ function formatTime(date) {
 
 onUnmounted(() => {
   const connection = socket.value
-  if (connection?.readyState === WebSocket.OPEN) connection.close()
+  stopHeartbeat()
+  if (connection?.readyState === WebSocket.OPEN) disconnect()
   if (connection?.readyState === WebSocket.CONNECTING) {
     connection.addEventListener('open', () => connection.close(), { once: true })
   }
@@ -402,10 +537,14 @@ onUnmounted(() => {
           />
           <p class="field-hint">Обычно это ws://localhost:5000/ws</p>
 
+          <label v-if="isConnected" for="user-id">Ваш ID для сообщений</label>
+          <input v-if="isConnected" id="user-id" :value="userId" readonly @focus="$event.target.select()" />
+          <p v-if="isConnected" class="field-hint">Передайте этот ID собеседнику для личной переписки.</p>
+
           <button class="connect-button" :class="{ 'is-disconnect': isConnected }" type="submit" :disabled="isConnecting">
             <span v-if="isConnecting" class="button-spinner" />
             <span v-else class="button-indicator" />
-            {{ isConnected ? 'Отключиться' : status === 'authenticating' ? 'Проверяем вход…' : status === 'connecting' ? 'Подключаемся…' : 'Подключиться' }}
+            {{ isConnected ? 'Отключиться' : status === 'disconnecting' ? 'Отключаемся…' : status === 'authenticating' ? 'Проверяем вход…' : status === 'connecting' ? 'Подключаемся…' : 'Подключиться' }}
           </button>
         </form>
 
@@ -467,12 +606,12 @@ onUnmounted(() => {
 
         <form class="composer" @submit.prevent="sendMessage">
           <label class="recipient-field" for="recipient">
-            <span>Кому</span>
+            <span>ID получателя</span>
             <input
               id="recipient"
               v-model="recipient"
               autocomplete="off"
-              placeholder="имя пользователя"
+              placeholder="UUID получателя"
               :disabled="!isConnected"
             />
           </label>

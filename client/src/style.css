@@ -141,7 +141,7 @@ h1, h2, h3, p { margin-top: 0; }
 .composer { padding: 15px 22px 17px; border-top: 1px solid #edf1f5; background: #fff; }
 .recipient-field { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
 .recipient-field > span { color: #8492a1; font-size: 10px; font-weight: 700; }
-.recipient-field input { width: 190px; height: 31px; padding: 0 10px; border-radius: 8px; font-size: 11px; }
+.recipient-field input { width: 300px; max-width: 100%; height: 31px; padding: 0 10px; border-radius: 8px; font-size: 11px; }
 .recipient-field input:disabled { color: #a0adba; background: #f7f9fb; }
 .composer-row { display: flex; align-items: flex-end; gap: 11px; }
 .composer textarea { width: 100%; min-height: 39px; max-height: 110px; resize: vertical; padding: 10px 12px; border: 1px solid #e6ebf1; border-radius: 10px; outline: none; background: #fbfcfe; color: #314457; font-size: 11px; line-height: 1.5; transition: border-color 0.18s, box-shadow 0.18s; }

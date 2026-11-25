@@ -12,6 +12,7 @@ public sealed class WebSocketEndpoint
 {
     private const int MaximumMessageBytes = 64 * 1024;
     private const int ReceiveBufferBytes = 4096;
+    private static readonly TimeSpan ClientIdleTimeout = TimeSpan.FromSeconds(45);
     private readonly ILogger<WebSocketEndpoint> _logger;
     private readonly ConnectionManager _connections;
     private readonly MessageHandler _messageHandler;
@@ -60,19 +61,22 @@ public sealed class WebSocketEndpoint
         }
         finally
         {
-            _connections.RemoveConnection(socket);
-            await CloseSocketAsync(socket);
+            await _connections.CloseAsync(
+                socket,
+                WebSocketCloseStatus.NormalClosure,
+                "Connection closed.",
+                CancellationToken.None);
         }
     }
 
     /// <summary>
-    /// Receives, validates, and dispatches messages until a close frame arrives.
+    /// Собирает сообщение и валидирует
     /// </summary>
     private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken cancellationToken)
     {
         while (socket.State == WebSocketState.Open)
         {
-            var incoming = await ReceiveMessageAsync(socket, cancellationToken);
+            var incoming = await ReceiveWithIdleTimeoutAsync(socket, cancellationToken);
             if (incoming is null)
             {
                 return;
@@ -103,7 +107,52 @@ public sealed class WebSocketEndpoint
     }
 
     /// <summary>
-    /// Collects one fragmented WebSocket message while enforcing the payload limit.
+    /// Closes inactive clients while keeping the pending receive available for the close handshake.
+    /// </summary>
+    private async Task<IncomingMessage?> ReceiveWithIdleTimeoutAsync(WebSocket socket, CancellationToken cancellationToken)
+    {
+        using var delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var receiveTask = ReceiveMessageAsync(socket, cancellationToken);
+        var idleDelay = Task.Delay(ClientIdleTimeout, delayCancellation.Token);
+        if (await Task.WhenAny(receiveTask, idleDelay) == receiveTask)
+        {
+            delayCancellation.Cancel();
+            return await receiveTask;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        await _connections.StartCloseAsync(socket, WebSocketCloseStatus.NormalClosure, "Idle timeout.", cancellationToken);
+        await FinishIdleCloseAsync(socket, receiveTask, cancellationToken);
+        return null;
+    }
+
+    /// <summary>
+    /// Waits briefly for the inactive client to acknowledge the server's close frame.
+    /// </summary>
+    private static async Task FinishIdleCloseAsync(
+        WebSocket socket, Task<IncomingMessage?> receiveTask, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var incoming = await receiveTask.WaitAsync(timeout.Token);
+            while (incoming is not null && socket.State == WebSocketState.CloseSent)
+            {
+                incoming = await ReceiveMessageAsync(socket, timeout.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            socket.Abort();
+            try { await receiveTask; }
+            catch (WebSocketException) { }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    /// <summary>
+    /// Сбор сообщения и лимиты
     /// </summary>
     private static async Task<IncomingMessage?> ReceiveMessageAsync(
         WebSocket socket,
@@ -146,29 +195,6 @@ public sealed class WebSocketEndpoint
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    /// <summary>
-    /// Completes a close handshake when possible and ignores an already-closed socket.
-    /// </summary>
-    private static async Task CloseSocketAsync(WebSocket socket)
-    {
-        if (socket.State is not (WebSocketState.Open or WebSocketState.CloseReceived))
-        {
-            return;
-        }
-
-        try
-        {
-            await socket.CloseOutputAsync(
-                WebSocketCloseStatus.NormalClosure,
-                "Connection closed.",
-                CancellationToken.None);
-        }
-        catch (WebSocketException)
-        {
-            // The peer may have closed the transport before the close frame was sent.
         }
     }
 

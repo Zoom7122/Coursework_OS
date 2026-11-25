@@ -6,11 +6,6 @@ namespace MessagingServer.Models.Protocols;
 public sealed class ErrorResponse(string code, string message)
 {
     /// <summary>
-    /// Gets the response type understood by protocol clients.
-    /// </summary>
-    public string Type => "ERROR";
-
-    /// <summary>
     /// Gets the machine-readable error code.
     /// </summary>
     public string Code { get; } = code;
