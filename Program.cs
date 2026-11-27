@@ -1,6 +1,10 @@
 using MessagingServer.Endpoints;
 using MessagingServer.Services;
-using MessagingServer.Services.CommandHandlers;
+using MessagingServer.Services.CommandHandlers.Abstractions;
+using MessagingServer.Services.CommandHandlers.Groups;
+using MessagingServer.Services.CommandHandlers.Messages;
+using MessagingServer.Services.CommandHandlers.System;
+using MessagingServer.Services.CommandHandlers.Users;
 
 var builder = WebApplication.CreateBuilder(args);
 

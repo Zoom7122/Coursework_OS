@@ -1,8 +1,9 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
 using MessagingServer.Services;
+using MessagingServer.Services.CommandHandlers.Abstractions;
 
-namespace MessagingServer.Services.CommandHandlers;
+namespace MessagingServer.Services.CommandHandlers.Groups;
 
 /// <summary>
 /// Forwards a text message to the active members of a group.

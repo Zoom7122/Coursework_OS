@@ -1,7 +1,9 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
+using MessagingServer.Services.CommandHandlers.Abstractions;
 
-namespace MessagingServer.Services.CommandHandlers;
+namespace MessagingServer.Services.CommandHandlers.Messages;
 
 /// <summary>
 /// Returns an authorized page from a direct or group message history.

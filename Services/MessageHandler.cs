@@ -1,7 +1,7 @@
 using System.Net.WebSockets;
 using System.Text.Json;
 using MessagingServer.Models.Protocols;
-using MessagingServer.Services.CommandHandlers;
+using MessagingServer.Services.CommandHandlers.Abstractions;
 
 namespace MessagingServer.Services;
 
@@ -64,23 +64,16 @@ public sealed class MessageHandler
     /// </summary>
     private async Task HandleDocumentAsync(WebSocket socket, JsonElement root, CancellationToken cancellationToken)
     {
-        if (root.ValueKind != JsonValueKind.Object)
-        {
-            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A message object is required.", null, cancellationToken);
-            return;
-        }
-
-        var requestId = ReadRequestId(root);
+        var requestId = await ValidateRootAsync(socket, root, cancellationToken);
         if (requestId is null)
         {
-            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidRequestId, "A valid requestId is required.", null, cancellationToken);
             return;
         }
 
-        ProtocolRequest<JsonElement>? request;
+        ProtocolRequest<JsonElement>? requestCandidate;
         try
         {
-            request = root.Deserialize<ProtocolRequest<JsonElement>>(JsonOptions);
+            requestCandidate = root.Deserialize<ProtocolRequest<JsonElement>>(JsonOptions);
         }
         catch (JsonException)
         {
@@ -88,15 +81,9 @@ public sealed class MessageHandler
             return;
         }
 
-        if (request is null || request.Payload.ValueKind != JsonValueKind.Object || string.IsNullOrWhiteSpace(request.Type))
+        var request = await ValidateRequestAsync(socket, requestCandidate, requestId.Value, cancellationToken);
+        if (request is null)
         {
-            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A type and object payload are required.", requestId, cancellationToken);
-            return;
-        }
-
-        if (request.Version != ProtocolEnvelope.CurrentVersion)
-        {
-            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.UnsupportedVersion, "Unsupported protocol version.", request.RequestId, cancellationToken);
             return;
         }
 
@@ -112,6 +99,52 @@ public sealed class MessageHandler
         }
 
         await handler.HandleAsync(socket, request, cancellationToken);
+    }
+
+    /// <summary>
+    /// Validates the root JSON value and extracts its valid request identifier.
+    /// </summary>
+    private async Task<Guid?> ValidateRootAsync(
+        WebSocket socket, JsonElement root, CancellationToken cancellationToken)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A message object is required.", null, cancellationToken);
+            return null;
+        }
+
+        var requestId = ReadRequestId(root);
+        if (requestId is null)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidRequestId, "A valid requestId is required.", null, cancellationToken);
+            return null;
+        }
+
+        return requestId;
+    }
+
+    /// <summary>
+    /// Validates the deserialized request fields and reports invalid envelopes.
+    /// </summary>
+    private async Task<ProtocolRequest<JsonElement>?> ValidateRequestAsync(
+        WebSocket socket,
+        ProtocolRequest<JsonElement>? request,
+        Guid requestId,
+        CancellationToken cancellationToken)
+    {
+        if (request is null || request.Payload.ValueKind != JsonValueKind.Object || string.IsNullOrWhiteSpace(request.Type))
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A type and object payload are required.", requestId, cancellationToken);
+            return null;
+        }
+
+        if (request.Version != ProtocolEnvelope.CurrentVersion)
+        {
+            await LogAndSendErrorAsync(socket, ProtocolErrorCodes.UnsupportedVersion, "Unsupported protocol version.", request.RequestId, cancellationToken);
+            return null;
+        }
+
+        return request;
     }
 
     /// <summary>

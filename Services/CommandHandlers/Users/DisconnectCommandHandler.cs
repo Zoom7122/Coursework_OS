@@ -1,7 +1,9 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
+using MessagingServer.Services;
+using MessagingServer.Services.CommandHandlers.Abstractions;
 
-namespace MessagingServer.Services.CommandHandlers;
+namespace MessagingServer.Services.CommandHandlers.Users;
 
 /// <summary>
 /// Ends a WebSocket session when its client requests disconnection.

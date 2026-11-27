@@ -1,8 +1,9 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
 using MessagingServer.Services;
+using MessagingServer.Services.CommandHandlers.Abstractions;
 
-namespace MessagingServer.Services.CommandHandlers;
+namespace MessagingServer.Services.CommandHandlers.Groups;
 
 /// <summary>
 /// Creates a group and makes the connected user its first member.
@@ -37,28 +38,9 @@ public sealed class CreateGroupCommandHandler(
         }
 
         var payload = request.Payload;
-        var groupName = payload.GroupName?.Trim();
-        if (string.IsNullOrWhiteSpace(groupName))
+        if (!TryValidatePayload(payload, out var groupName, out var isPrivate, out var errorCode, out var error))
         {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "Group name is required.", cancellationToken);
-            return;
-        }
-
-        if (payload.IsPrivate is not bool isPrivate)
-        {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "isPrivate is required.", cancellationToken);
-            return;
-        }
-
-        if (isPrivate && (!payload.IsPasswordSpecified || string.IsNullOrEmpty(payload.Password)))
-        {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupPasswordRequired, "Group password is required.", cancellationToken);
-            return;
-        }
-
-        if (!isPrivate && (!payload.IsPasswordSpecified || payload.Password is not null))
-        {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "Password must be present and null for a public group.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
@@ -68,6 +50,51 @@ public sealed class CreateGroupCommandHandler(
             socket,
             new ProtocolEnvelope("GROUP_CREATED", request.RequestId, createdGroup),
             cancellationToken);
+    }
+
+    /// <summary>
+    /// Validates and normalizes the group creation payload.
+    /// </summary>
+    private static bool TryValidatePayload(
+        CreateGroupPayload payload,
+        out string groupName,
+        out bool isPrivate,
+        out string errorCode,
+        out string error)
+    {
+        groupName = payload.GroupName?.Trim() ?? string.Empty;
+        isPrivate = false;
+        errorCode = ProtocolErrorCodes.InvalidPayload;
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(groupName))
+        {
+            error = "Group name is required.";
+            return false;
+        }
+
+        if (payload.IsPrivate is not bool requestedPrivacy)
+        {
+            error = "isPrivate is required.";
+            return false;
+        }
+
+        isPrivate = requestedPrivacy;
+        if (isPrivate && (!payload.IsPasswordSpecified || string.IsNullOrEmpty(payload.Password)))
+        {
+            errorCode = ProtocolErrorCodes.GroupPasswordRequired;
+            error = "Group password is required.";
+            return false;
+        }
+
+        if (!isPrivate && (!payload.IsPasswordSpecified || payload.Password is not null))
+        {
+            error = "Password must be present and null for a public group.";
+            return false;
+        }
+
+        errorCode = string.Empty;
+        return true;
     }
 
     /// <summary>

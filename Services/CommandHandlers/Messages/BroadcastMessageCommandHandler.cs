@@ -1,6 +1,8 @@
 using System.Net.WebSockets;
 using MessagingServer.Models.Protocols;
-namespace MessagingServer.Services.CommandHandlers;
+using MessagingServer.Services;
+
+namespace MessagingServer.Services.CommandHandlers.Messages;
 
 /// <summary>
 /// Delivers a text notification to all registered users except its sender.
