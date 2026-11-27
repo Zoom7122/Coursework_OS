@@ -1,14 +1,28 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref } from 'vue'
 
-const wsUrl = ref(import.meta.env.VITE_WS_URL || 'ws://localhost:5000/ws')
+const websocketUrl = (import.meta.env.VITE_WS_URL || '').trim()
+const authMode = ref('login')
 const username = ref('')
 const userId = ref('')
 const password = ref('')
 const recipient = ref('')
-const groupName = ref('')
+const groupNameInput = ref('')
+const isPrivateGroup = ref(false)
+const createGroupPassword = ref('')
+const joinGroupPassword = ref('')
+const groupSearchName = ref('')
+const groupSearchOffset = ref(0)
+const groupSearchResults = ref([])
+const isGroupWindowOpen = ref(false)
+const selectedJoinGroup = ref(null)
 const groups = ref([])
 const activeGroup = ref('')
+const historyPeerUsername = ref('')
+const historyTarget = ref(null)
+const historyOffset = ref(0)
+const historyHasMore = ref(false)
+const historyLoading = ref(false)
 const draft = ref('')
 const status = ref('disconnected')
 const socket = ref(null)
@@ -17,10 +31,14 @@ const messages = ref([])
 const messageList = ref(null)
 let nextMessageId = 0
 let connectRequestId = null
+let createUserRequestId = null
 let pendingPingId = null
 let heartbeatInterval = null
 let heartbeatTimeout = null
 let disconnectTimeout = null
+const pendingHistoryRequests = new Map()
+const pendingGroupJoinRequests = reactive(new Map())
+const groupWindowError = ref('')
 
 const HEARTBEAT_INTERVAL_MS = 15_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
@@ -36,7 +54,9 @@ const statusLabel = computed(() => {
   return {
     disconnected: 'WebSocket отключён',
     connecting: 'Подключаемся к серверу…',
-    authenticating: 'WebSocket установлен · проверяем вход',
+    authenticating: authMode.value === 'signup' && createUserRequestId
+      ? 'WebSocket установлен · создаём учётную запись'
+      : 'WebSocket установлен · проверяем вход',
     disconnecting: 'Отключаемся от сервера…',
     'auth-error': 'WebSocket установлен · ошибка входа',
     error: 'Ошибка WebSocket-соединения',
@@ -58,15 +78,20 @@ function addSystemMessage(content, kind = 'system') {
 
 /** Adds an incoming or outgoing text message to the conversation. */
 function addChatMessage(message) {
+  if (message.messageId && messages.value.some(existing => existing.messageId === message.messageId)) return
+
   messages.value.push({
-    id: nextMessageId++,
+    id: message.messageId || nextMessageId++,
+    messageId: message.messageId || null,
     kind: message.kind,
     sender: message.sender,
     recipient: message.recipient,
+    groupId: message.groupId,
     groupName: message.groupName,
     isBroadcast: message.isBroadcast,
     content: message.content,
-    time: new Date(),
+    time: message.sentAt ? new Date(message.sentAt) : new Date(),
+    isHistory: Boolean(message.isHistory),
   })
   scrollToLatest()
 }
@@ -136,54 +161,153 @@ function startHeartbeat(connection) {
 function handleChatResponse(type, payload) {
   if (type === 'NEW_MESSAGE') {
     addChatMessage({
-      kind: 'incoming',
-      sender: payload.senderUsername || 'Неизвестный пользователь',
+      kind: payload.sender?.username === username.value.trim() ? 'outgoing' : 'incoming',
+      messageId: payload.messageId,
+      sender: payload.sender?.username || 'Неизвестный пользователь',
       isBroadcast: payload.deliveryMode === 'BROADCAST',
       content: payload.content || '',
+      sentAt: payload.sentAt,
     })
     return
   }
 
   addChatMessage({
-    kind: payload.sender === username.value.trim() ? 'outgoing' : 'incoming',
-    sender: payload.sender || 'Неизвестный пользователь',
-    groupName: payload.groupName,
+    kind: payload.sender?.username === username.value.trim() ? 'outgoing' : 'incoming',
+    messageId: payload.messageId,
+    sender: payload.sender?.username || 'Неизвестный пользователь',
+    groupId: payload.groupId,
+    groupName: getGroupName(payload.groupId),
     content: payload.content || '',
+    sentAt: payload.sentAt,
   })
 }
 
+/** Adds a chronological history page before the messages already on screen. */
+async function addHistoryPage(target, payload) {
+  const records = Array.isArray(payload.messages) ? payload.messages : []
+  const knownIds = new Set(messages.value.map(message => message.messageId).filter(Boolean))
+  const page = records
+    .filter(message => !message.messageId || !knownIds.has(message.messageId))
+    .map(message => ({
+      id: message.messageId || nextMessageId++,
+      messageId: message.messageId || null,
+      kind: message.sender?.username === username.value.trim() ? 'outgoing' : 'incoming',
+      sender: message.sender?.username || 'Неизвестный пользователь',
+      recipient: target.peerUsername,
+      groupId: message.groupId,
+      groupName: getGroupName(message.groupId),
+      isBroadcast: false,
+      content: message.content || '',
+      time: new Date(message.sentAt),
+      isHistory: true,
+    }))
+  const previousHeight = messageList.value?.scrollHeight || 0
+  messages.value = [...page, ...messages.value]
+  await nextTick()
+  if (previousHeight && messageList.value) {
+    messageList.value.scrollTop += messageList.value.scrollHeight - previousHeight
+  } else {
+    scrollToLatest()
+  }
+}
+
 /** Applies a group membership confirmation from the server. */
-function handleGroupResponse(type, payload) {
+function handleGroupResponse(type, payload, requestId) {
   if (type === 'GROUP_CREATED' || type === 'GROUP_JOINED') {
-    const joinedGroup = payload.groupName
-    if (joinedGroup && !groups.value.includes(joinedGroup)) {
-      groups.value.push(joinedGroup)
-    }
-    if (joinedGroup) {
-      groupName.value = joinedGroup
-      activeGroup.value = joinedGroup
+    const joinedGroupId = payload.groupId
+    if (requestId) pendingGroupJoinRequests.delete(requestId)
+    if (isValidUuid(joinedGroupId)) {
+      const knownGroup = findGroupSummary(joinedGroupId)
+      const group = {
+        groupId: joinedGroupId,
+        groupName: payload.groupName || knownGroup?.groupName || 'Без названия',
+        isPrivate: typeof payload.isPrivate === 'boolean' ? payload.isPrivate : knownGroup?.isPrivate === true,
+      }
+      rememberGroup(group)
+      activeGroup.value = joinedGroupId
       addSystemMessage(
         type === 'GROUP_CREATED'
-          ? `Группа «${joinedGroup}» создана.`
-          : `Вы вступили в группу «${joinedGroup}».`,
+          ? `Группа «${group.groupName}» создана.`
+          : `Вы вступили в группу «${group.groupName}».`,
       )
+      if (type === 'GROUP_JOINED') {
+        groupWindowError.value = ''
+        closeGroupWindow()
+      }
     }
     return
   }
 
   if (type === 'GROUP_LEFT') {
-    const leftGroup = payload.groupName
-    groups.value = groups.value.filter(name => name !== leftGroup)
-    if (activeGroup.value === leftGroup) activeGroup.value = groups.value[0] || ''
-    addSystemMessage(`Вы вышли из группы «${leftGroup}».`)
+    const leftGroupId = payload.groupId
+    const leftGroupName = getGroupName(leftGroupId)
+    groups.value = groups.value.filter(group => group.groupId !== leftGroupId)
+    if (activeGroup.value === leftGroupId) activeGroup.value = groups.value[0]?.groupId || ''
+    addSystemMessage(`Вы вышли из группы «${leftGroupName}».`)
     return
   }
+}
 
+/** Opens the group picker with valid summaries returned by FIND_GROUPS. */
+function handleGroupsFound(payload) {
+  const results = Array.isArray(payload.groups) ? payload.groups : []
+  groupSearchResults.value = results.filter(group =>
+    group && isValidUuid(group.groupId) && typeof group.groupName === 'string' && typeof group.isPrivate === 'boolean',
+  )
+  isGroupWindowOpen.value = true
+  selectedJoinGroup.value = null
+  joinGroupPassword.value = ''
+}
+
+/** Finds known display details for a group without exposing its identifier. */
+function findGroupSummary(groupId) {
+  return groups.value.find(group => group.groupId === groupId)
+    || groupSearchResults.value.find(group => group.groupId === groupId)
+}
+
+/** Returns a group name for chat labels, falling back to a neutral word. */
+function getGroupName(groupId) {
+  return findGroupSummary(groupId)?.groupName || 'группе'
+}
+
+/** Stores a joined group summary and updates it if the group is already known. */
+function rememberGroup(group) {
+  const index = groups.value.findIndex(existing => existing.groupId === group.groupId)
+  if (index === -1) groups.value.push(group)
+  else groups.value[index] = group
+}
+
+/** Prevents duplicate join requests while a group response is pending. */
+function isGroupJoinPending(groupId) {
+  return [...pendingGroupJoinRequests.values()].includes(groupId)
+}
+
+/** Applies a correlated history response and records the next older-page offset. */
+function handleHistoryResponse(requestId, payload) {
+  const pending = pendingHistoryRequests.get(requestId)
+  if (!pending) return
+
+  pendingHistoryRequests.delete(requestId)
+  historyLoading.value = pendingHistoryRequests.size > 0
+  historyTarget.value = pending.target
+  const pageLength = Array.isArray(payload.messages) ? payload.messages.length : 0
+  historyOffset.value = pending.offset + pageLength
+  historyHasMore.value = payload.hasMore === true
+  addHistoryPage(pending.target, payload)
 }
 
 /** Displays a protocol error and ends a rejected registration. */
-function handleProtocolError(connection, payload) {
+function handleProtocolError(connection, payload, requestId) {
   addSystemMessage(payload.message || 'Сервер сообщил об ошибке.', 'error')
+  if (requestId && pendingHistoryRequests.has(requestId)) {
+    pendingHistoryRequests.delete(requestId)
+    historyLoading.value = false
+  }
+  if (requestId && pendingGroupJoinRequests.has(requestId)) {
+    pendingGroupJoinRequests.delete(requestId)
+    joinGroupPassword.value = ''
+    if (isGroupWindowOpen.value) groupWindowError.value = payload.message || 'Не удалось вступить в группу.'
+  }
   if (!isRegistered.value && status.value === 'authenticating') {
     socket.value = null
     status.value = 'auth-error'
@@ -231,17 +355,38 @@ function handleServerMessage(connection, event) {
     }
   } else if (type === 'NEW_MESSAGE' || type === 'GROUP_MESSAGE') {
     handleChatResponse(type, payload)
+  } else if (type === 'USER_CREATED' && requestId === createUserRequestId && status.value === 'authenticating') {
+    createUserRequestId = null
+    sendConnectRequest(connection, username.value.trim(), password.value)
+  } else if (type === 'MESSAGE_HISTORY') {
+    handleHistoryResponse(requestId, payload)
   } else if (['GROUP_CREATED', 'GROUP_JOINED', 'GROUP_LEFT'].includes(type)) {
-    handleGroupResponse(type, payload)
+    handleGroupResponse(type, payload, requestId)
+  } else if (type === 'GROUPS_FOUND') {
+    handleGroupsFound(payload)
   } else if (type === 'ERROR') {
-    handleProtocolError(connection, payload)
+    handleProtocolError(connection, payload, requestId)
   } else {
     addSystemMessage('Получен неизвестный ответ сервера.', 'error')
   }
 }
 
 /** Registers the selected user after the WebSocket handshake succeeds. */
-function handleConnectionOpen(connection, cleanUsername, cleanPassword) {
+function sendConnectRequest(connection, cleanUsername, cleanPassword) {
+  try {
+    connectRequestId = sendProtocolMessage(connection, 'CONNECT', {
+      username: cleanUsername,
+      password: cleanPassword,
+    })
+  } catch {
+    status.value = 'error'
+    addSystemMessage('Не удалось отправить запрос на подключение.', 'error')
+    connection.close(1000, 'Registration failed')
+  }
+}
+
+/** Starts login or registration after the WebSocket handshake succeeds. */
+function handleConnectionOpen(connection, cleanUsername, cleanPassword, mode) {
   if (socket.value !== connection) {
     connection.close(1000, 'Connection cancelled')
     return
@@ -249,10 +394,14 @@ function handleConnectionOpen(connection, cleanUsername, cleanPassword) {
 
   status.value = 'authenticating'
   try {
-    connectRequestId = sendProtocolMessage(connection, 'CONNECT', {
-      username: cleanUsername,
-      password: cleanPassword,
-    })
+    if (mode === 'signup') {
+      createUserRequestId = sendProtocolMessage(connection, 'CREATE_USER', {
+        username: cleanUsername,
+        password: cleanPassword,
+      })
+    } else {
+      sendConnectRequest(connection, cleanUsername, cleanPassword)
+    }
   } catch {
     status.value = 'error'
     addSystemMessage('Не удалось отправить запрос на подключение.', 'error')
@@ -269,21 +418,27 @@ function handleConnectionClose(connection) {
   clearTimeout(disconnectTimeout)
   disconnectTimeout = null
   connectRequestId = null
+  createUserRequestId = null
+  pendingHistoryRequests.clear()
+  pendingGroupJoinRequests.clear()
+  historyLoading.value = false
   socket.value = null
   isRegistered.value = false
   userId.value = ''
   if (status.value !== 'error') status.value = 'disconnected'
   if (wasRegistered) {
     groups.value = []
+    groupSearchResults.value = []
+    pendingGroupJoinRequests.clear()
+    closeGroupWindow()
     activeGroup.value = ''
-    groupName.value = ''
     addSystemMessage('Соединение с сервером закрыто.')
   }
 }
 
 /** Attaches the protocol and lifecycle event handlers to a WebSocket. */
-function attachConnectionHandlers(connection, cleanUsername, cleanPassword) {
-  connection.addEventListener('open', () => handleConnectionOpen(connection, cleanUsername, cleanPassword))
+function attachConnectionHandlers(connection, cleanUsername, cleanPassword, mode) {
+  connection.addEventListener('open', () => handleConnectionOpen(connection, cleanUsername, cleanPassword, mode))
   connection.addEventListener('message', event => handleServerMessage(connection, event))
   connection.addEventListener('error', () => {
     if (socket.value === connection) {
@@ -298,10 +453,15 @@ function attachConnectionHandlers(connection, cleanUsername, cleanPassword) {
 function connect() {
   const cleanUsername = username.value.trim()
   const cleanPassword = password.value
-  const cleanUrl = wsUrl.value.trim()
+  const mode = authMode.value
 
-  if (!cleanUsername || !cleanPassword || !cleanUrl) {
-    addSystemMessage('Укажите имя пользователя, пароль и адрес WebSocket.', 'error')
+  if (!cleanUsername || !cleanPassword) {
+    addSystemMessage('Укажите имя пользователя и пароль.', 'error')
+    return
+  }
+
+  if (!websocketUrl) {
+    addSystemMessage('В конфигурации фронтенда не задан VITE_WS_URL.', 'error')
     return
   }
 
@@ -311,14 +471,21 @@ function connect() {
   isRegistered.value = false
 
   try {
-    const connection = new WebSocket(cleanUrl)
+    const connection = new WebSocket(websocketUrl)
     socket.value = connection
-    attachConnectionHandlers(connection, cleanUsername, cleanPassword)
+    attachConnectionHandlers(connection, cleanUsername, cleanPassword, mode)
   } catch {
     socket.value = null
     status.value = 'error'
     addSystemMessage('Не удалось открыть WebSocket. Проверьте адрес.', 'error')
   }
+}
+
+/** Switches between sign-in and account creation forms before connecting. */
+function setAuthMode(mode) {
+  if (isConnecting.value || isConnected.value) return
+  authMode.value = mode
+  status.value = 'disconnected'
 }
 
 /** Requests a graceful disconnect and waits for the server's close frame. */
@@ -331,8 +498,13 @@ function disconnect() {
   userId.value = ''
   status.value = 'disconnecting'
   groups.value = []
+  groupSearchResults.value = []
+  pendingGroupJoinRequests.clear()
+  closeGroupWindow()
   activeGroup.value = ''
-  groupName.value = ''
+  historyTarget.value = null
+  historyOffset.value = 0
+  historyHasMore.value = false
   addSystemMessage('Вы отключились от чата.')
 
   if (connection.readyState === WebSocket.OPEN) {
@@ -419,26 +591,194 @@ function isValidUuid(value) {
     && value !== '00000000-0000-0000-0000-000000000000'
 }
 
-/** Sends a create, join, or leave command for the entered group name. */
-function sendGroupCommand(type) {
+/** Creates a group by name and lets the server generate its identifier. */
+function createGroup() {
   const connection = socket.value
-  const cleanGroupName = groupName.value.trim()
+  const groupName = groupNameInput.value.trim()
 
   if (!isRegistered.value || connection?.readyState !== WebSocket.OPEN) {
     addSystemMessage('Сначала подключитесь к серверу.', 'error')
     return
   }
 
-  if (!cleanGroupName) {
-    addSystemMessage('Введите название группы.', 'error')
+  if (!groupName) {
+    addSystemMessage('Укажите имя группы.', 'error')
+    return
+  }
+
+  if (isPrivateGroup.value && !createGroupPassword.value) {
+    addSystemMessage('Для приватной группы укажите пароль.', 'error')
     return
   }
 
   try {
-    sendProtocolMessage(connection, type, { groupName: cleanGroupName })
+    sendProtocolMessage(connection, 'CREATE_GROUP', {
+      groupName,
+      isPrivate: isPrivateGroup.value,
+      password: isPrivateGroup.value ? createGroupPassword.value : null,
+    })
+    groupNameInput.value = ''
+    createGroupPassword.value = ''
+    isPrivateGroup.value = false
   } catch {
-    addSystemMessage('Команду группы не удалось отправить.', 'error')
+    addSystemMessage('Группу не удалось создать.', 'error')
   }
+}
+
+/** Opens the password prompt for private groups or joins public groups immediately. */
+function selectGroupToJoin(group) {
+  groupWindowError.value = ''
+  selectedJoinGroup.value = group.isPrivate ? group : null
+  joinGroupPassword.value = ''
+  if (!group.isPrivate) sendGroupJoin(group, null)
+}
+
+/** Sends JOIN_GROUP with the selected group's password when it is private. */
+function joinSelectedGroup() {
+  const group = selectedJoinGroup.value
+  if (!group) return
+  if (!joinGroupPassword.value) {
+    groupWindowError.value = 'Для приватной группы укажите пароль.'
+    return
+  }
+  sendGroupJoin(group, joinGroupPassword.value)
+}
+
+/** Cancels the selected private-group join without closing the group list. */
+function cancelGroupSelection() {
+  selectedJoinGroup.value = null
+  joinGroupPassword.value = ''
+  groupWindowError.value = ''
+}
+
+/** Sends JOIN_GROUP for a known group without showing its ID in the interface. */
+function sendGroupJoin(group, groupPassword) {
+  const connection = socket.value
+
+  if (!isRegistered.value || connection?.readyState !== WebSocket.OPEN) {
+    addSystemMessage('Сначала подключитесь к серверу.', 'error')
+    return
+  }
+
+  try {
+    groupWindowError.value = ''
+    const requestId = sendProtocolMessage(connection, 'JOIN_GROUP', {
+      groupId: group.groupId,
+      password: group.isPrivate ? groupPassword : null,
+    })
+    pendingGroupJoinRequests.set(requestId, group.groupId)
+  } catch {
+    groupWindowError.value = 'Не удалось отправить запрос на вступление.'
+  }
+}
+
+/** Leaves the currently selected group. */
+function leaveActiveGroup() {
+  const connection = socket.value
+  if (!activeGroup.value || !isRegistered.value || connection?.readyState !== WebSocket.OPEN) return
+
+  try {
+    sendProtocolMessage(connection, 'LEAVE_GROUP', { groupId: activeGroup.value })
+  } catch {
+    addSystemMessage('Не удалось выйти из группы.', 'error')
+  }
+}
+
+/** Closes the group picker and clears any private-group password from the form. */
+function closeGroupWindow() {
+  isGroupWindowOpen.value = false
+  selectedJoinGroup.value = null
+  joinGroupPassword.value = ''
+  groupWindowError.value = ''
+}
+
+/** Sends the optional name filter and required integer offset to FIND_GROUPS. */
+function findGroups() {
+  const connection = socket.value
+  const rawOffset = groupSearchOffset.value
+  const offset = Number(rawOffset)
+
+  if (!isRegistered.value || connection?.readyState !== WebSocket.OPEN) {
+    addSystemMessage('Сначала подключитесь к серверу.', 'error')
+    return
+  }
+
+  if (String(rawOffset).trim() === '' || !Number.isInteger(offset) || offset < 0 || offset > 2_147_483_647) {
+    addSystemMessage('Смещение должно быть целым неотрицательным числом.', 'error')
+    return
+  }
+
+  try {
+    closeGroupWindow()
+    sendProtocolMessage(connection, 'FIND_GROUPS', {
+      name: groupSearchName.value.trim(),
+      offset,
+    })
+  } catch {
+    addSystemMessage('Не удалось отправить запрос на поиск групп.', 'error')
+  }
+}
+
+/** Sends a history request and tracks its correlated response. */
+function requestHistory(target, offset) {
+  const connection = socket.value
+  if (!isRegistered.value || connection?.readyState !== WebSocket.OPEN) {
+    addSystemMessage('Сначала подключитесь к серверу.', 'error')
+    return
+  }
+  if (historyLoading.value) return
+
+  const payload = {
+    conversationType: target.conversationType,
+    peerUsername: target.peerUsername,
+    groupId: target.groupId,
+    offset,
+    limit: 50,
+  }
+  try {
+    const requestId = sendProtocolMessage(connection, 'GET_HISTORY', payload)
+    pendingHistoryRequests.set(requestId, { target, offset })
+    historyLoading.value = true
+  } catch {
+    addSystemMessage('Не удалось запросить историю сообщений.', 'error')
+  }
+}
+
+/** Loads the latest page of a direct conversation by the other account's username. */
+function loadDirectHistory() {
+  const peerUsername = historyPeerUsername.value.trim()
+  if (!peerUsername) {
+    addSystemMessage('Укажите имя собеседника для загрузки истории.', 'error')
+    return
+  }
+
+  const target = { conversationType: 'DIRECT', peerUsername }
+  messages.value = messages.value.filter(message => !message.isHistory)
+  historyTarget.value = target
+  historyOffset.value = 0
+  historyHasMore.value = false
+  requestHistory(target, 0)
+}
+
+/** Loads the latest page of the selected group's history. */
+function loadGroupHistory() {
+  if (!isValidUuid(activeGroup.value)) {
+    addSystemMessage('Сначала выберите группу.', 'error')
+    return
+  }
+
+  const target = { conversationType: 'GROUP', groupId: activeGroup.value }
+  messages.value = messages.value.filter(message => !message.isHistory)
+  historyTarget.value = target
+  historyOffset.value = 0
+  historyHasMore.value = false
+  requestHistory(target, 0)
+}
+
+/** Requests the next page of older messages for the currently selected history target. */
+function loadOlderHistory() {
+  if (!historyTarget.value || !historyHasMore.value || historyLoading.value) return
+  requestHistory(historyTarget.value, historyOffset.value)
 }
 
 /** Sends the draft message to the selected group. */
@@ -455,7 +795,7 @@ function sendGroupMessage() {
 
   try {
     sendProtocolMessage(connection, 'SEND_GROUP_MESSAGE', {
-      groupName: activeGroup.value,
+      groupId: activeGroup.value,
       content,
     })
     draft.value = ''
@@ -490,6 +830,91 @@ onUnmounted(() => {
         <span class="brand-name">Messenger</span>
       </a>
       <span class="topbar-caption">ЧАТ ПО WEBSOCKET</span>
+      <details class="group-window">
+        <summary aria-label="Открыть или закрыть окно управления группами">
+          <span class="group-window-icon" aria-hidden="true">▦</span>
+          <span class="group-window-label">Группы</span>
+        </summary>
+        <section class="group-tools" aria-label="Управление группами и история">
+          <header class="group-window-heading">
+            <div>
+              <div class="card-eyebrow">ПРОСТРАНСТВО ОБЩЕНИЯ</div>
+              <h2>Группы и история</h2>
+            </div>
+            <p>Создавайте группы, находите сообщества и возвращайтесь к перепискам.</p>
+          </header>
+          <div class="group-tools-heading">УПРАВЛЕНИЕ ГРУППАМИ</div>
+          <label for="group-name">Имя новой группы</label>
+          <input
+            id="group-name"
+            v-model="groupNameInput"
+            autocomplete="off"
+            placeholder="Например, Учебная группа"
+            :disabled="!isConnected"
+          />
+          <label class="checkbox-field">
+            <input v-model="isPrivateGroup" type="checkbox" :disabled="!isConnected" />
+            Приватная группа
+          </label>
+          <input
+            v-if="isPrivateGroup"
+            v-model="createGroupPassword"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Пароль группы"
+            aria-label="Пароль новой группы"
+            :disabled="!isConnected"
+          />
+          <button type="button" :disabled="!isConnected || !groupNameInput.trim() || (isPrivateGroup && !createGroupPassword)" @click="createGroup">Создать группу</button>
+
+          <label for="group-search-name">Имя для поиска</label>
+          <input
+            id="group-search-name"
+            v-model="groupSearchName"
+            autocomplete="off"
+            placeholder="Пустое имя — все группы"
+            :disabled="!isConnected"
+          />
+          <label for="group-search-offset">Offset</label>
+          <input
+            id="group-search-offset"
+            v-model.number="groupSearchOffset"
+            type="number"
+            min="0"
+            step="1"
+            :disabled="!isConnected"
+          />
+          <button type="button" :disabled="!isConnected" @click="findGroups">Найти группы</button>
+
+          <label for="active-group">Активная группа</label>
+          <select id="active-group" v-model="activeGroup" :disabled="!isConnected || groups.length === 0">
+            <option value="">Выберите группу</option>
+            <option v-for="group in groups" :key="group.groupId" :value="group.groupId">
+              {{ group.groupName }} · {{ group.isPrivate ? 'приватная' : 'открытая' }}
+            </option>
+          </select>
+          <div class="group-actions">
+            <button type="button" :disabled="!isConnected || !activeGroup" @click="leaveActiveGroup">Выйти из группы</button>
+          </div>
+
+          <div class="history-tools" aria-label="Загрузка истории">
+            <div class="group-tools-heading">ИСТОРИЯ ПЕРЕПИСКИ</div>
+            <label for="history-peer-username">История с собеседником</label>
+            <input
+              id="history-peer-username"
+              v-model="historyPeerUsername"
+              autocomplete="off"
+              placeholder="Имя пользователя"
+              :disabled="!isConnected"
+            />
+            <button type="button" :disabled="!isConnected || !historyPeerUsername.trim() || historyLoading" @click="loadDirectHistory">Загрузить историю переписки</button>
+            <button type="button" :disabled="!isConnected || !activeGroup || historyLoading" @click="loadGroupHistory">Загрузить историю группы</button>
+            <button v-if="historyHasMore" type="button" :disabled="!isConnected || historyLoading" @click="loadOlderHistory">
+              {{ historyLoading ? 'Загружаем…' : 'Загрузить более ранние сообщения' }}
+            </button>
+          </div>
+        </section>
+      </details>
       <div class="connection-status" :class="`status-${status}`" role="status" aria-live="polite">
         <span class="status-dot" aria-hidden="true" />
         <span>{{ statusLabel }}</span>
@@ -500,7 +925,12 @@ onUnmounted(() => {
       <aside class="setup-card">
         <div class="card-eyebrow"><span>01</span> НАЧАЛО РАБОТЫ</div>
         <h1>Подключение</h1>
-        <p class="card-description">Войдите под одной из тестовых учётных записей.</p>
+        <p class="card-description">{{ authMode === 'login' ? 'Войдите в существующую учётную запись.' : 'Создайте учётную запись и сразу войдите.' }}</p>
+
+        <div class="auth-mode-switch" role="group" aria-label="Режим учётной записи">
+          <button type="button" :class="{ active: authMode === 'login' }" :disabled="isConnecting || isConnected" @click="setAuthMode('login')">Вход</button>
+          <button type="button" :class="{ active: authMode === 'signup' }" :disabled="isConnecting || isConnected" @click="setAuthMode('signup')">Регистрация</button>
+        </div>
 
         <form class="connect-form" @submit.prevent="isConnected ? disconnect() : connect()">
           <label for="username">Ваше имя</label>
@@ -521,21 +951,12 @@ onUnmounted(() => {
             id="password"
             v-model="password"
             type="password"
-            autocomplete="current-password"
+            :autocomplete="authMode === 'signup' ? 'new-password' : 'current-password'"
             placeholder="Введите пароль"
             :disabled="isConnecting || isConnected"
           />
-          <p class="field-hint">Пользователи: vlad, alisa, bob, max, kate, john. Пароль: 123</p>
-
-          <label for="ws-url">Адрес WebSocket</label>
-          <input
-            id="ws-url"
-            v-model="wsUrl"
-            autocomplete="url"
-            spellcheck="false"
-            :disabled="isConnecting || isConnected"
-          />
-          <p class="field-hint">Обычно это ws://localhost:5000/ws</p>
+          <p v-if="authMode === 'login'" class="field-hint">Демо-пользователи: vlad, alisa, bob, max, kate, john. Пароль: 123</p>
+          <p v-else class="field-hint">Новая учётная запись будет храниться до перезапуска сервера.</p>
 
           <label v-if="isConnected" for="user-id">Ваш ID для сообщений</label>
           <input v-if="isConnected" id="user-id" :value="userId" readonly @focus="$event.target.select()" />
@@ -544,31 +965,9 @@ onUnmounted(() => {
           <button class="connect-button" :class="{ 'is-disconnect': isConnected }" type="submit" :disabled="isConnecting">
             <span v-if="isConnecting" class="button-spinner" />
             <span v-else class="button-indicator" />
-            {{ isConnected ? 'Отключиться' : status === 'disconnecting' ? 'Отключаемся…' : status === 'authenticating' ? 'Проверяем вход…' : status === 'connecting' ? 'Подключаемся…' : 'Подключиться' }}
+            {{ isConnected ? 'Отключиться' : status === 'disconnecting' ? 'Отключаемся…' : status === 'authenticating' ? 'Проверяем вход…' : status === 'connecting' ? 'Подключаемся…' : authMode === 'signup' ? 'Создать аккаунт' : 'Войти' }}
           </button>
         </form>
-
-        <section class="group-tools" aria-label="Управление группами">
-          <div class="group-tools-heading">ГРУППЫ</div>
-          <label for="group-name">Название группы</label>
-          <input
-            id="group-name"
-            v-model="groupName"
-            autocomplete="off"
-            placeholder="например, friends"
-            :disabled="!isConnected"
-          />
-          <div class="group-actions">
-            <button type="button" :disabled="!isConnected || !groupName.trim()" @click="sendGroupCommand('CREATE_GROUP')">Создать</button>
-            <button type="button" :disabled="!isConnected || !groupName.trim()" @click="sendGroupCommand('JOIN_GROUP')">Вступить</button>
-            <button type="button" :disabled="!isConnected || !groupName.trim()" @click="sendGroupCommand('LEAVE_GROUP')">Выйти</button>
-          </div>
-          <label for="active-group">Активная группа</label>
-          <select id="active-group" v-model="activeGroup" :disabled="!isConnected || groups.length === 0">
-            <option value="">Выберите группу</option>
-            <option v-for="name in groups" :key="name" :value="name">{{ name }}</option>
-          </select>
-        </section>
 
       </aside>
 
@@ -595,7 +994,7 @@ onUnmounted(() => {
               <div v-if="message.kind === 'incoming'" class="message-avatar" aria-hidden="true">{{ message.sender.charAt(0).toUpperCase() }}</div>
               <div class="message-body">
                 <div class="message-meta">
-                  <span>{{ message.groupName ? (message.kind === 'outgoing' ? `Вы · ${message.groupName}` : `${message.sender} · ${message.groupName}`) : (message.kind === 'outgoing' ? (message.isBroadcast ? 'Вы · всем' : `Вы → ${message.recipient}`) : (message.isBroadcast ? `${message.sender} · всем` : message.sender)) }}</span>
+                  <span>{{ message.groupId ? (message.kind === 'outgoing' ? `Вы · ${message.groupName}` : `${message.sender} · ${message.groupName}`) : (message.kind === 'outgoing' ? (message.isBroadcast ? 'Вы · всем' : `Вы → ${message.recipient}`) : (message.isBroadcast ? `${message.sender} · всем` : message.sender)) }}</span>
                   <time>{{ formatTime(message.time) }}</time>
                 </div>
                 <p class="message-bubble">{{ message.content }}</p>
@@ -629,7 +1028,7 @@ onUnmounted(() => {
               class="group-send-button"
               type="button"
               :disabled="!isConnected || !activeGroup || !draft.trim()"
-              :aria-label="activeGroup ? `Отправить сообщение в группу ${activeGroup}` : 'Выберите группу для отправки сообщения'"
+              :aria-label="activeGroup ? `Отправить сообщение в группу ${getGroupName(activeGroup)}` : 'Выберите группу для отправки сообщения'"
               title="Отправить сообщение в выбранную группу"
               @click="sendGroupMessage"
             >
@@ -658,5 +1057,56 @@ onUnmounted(() => {
         </form>
       </section>
     </main>
+
+    <div
+      v-if="isGroupWindowOpen"
+      class="group-modal-backdrop"
+      role="presentation"
+      @click.self="closeGroupWindow"
+      @keydown.esc="closeGroupWindow"
+    >
+      <section class="group-modal" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
+        <header class="group-modal-header">
+          <div>
+            <div class="card-eyebrow">ПОИСК ГРУПП</div>
+            <h2 id="group-modal-title">Найденные группы</h2>
+          </div>
+          <button class="group-modal-close" type="button" aria-label="Закрыть окно групп" @click="closeGroupWindow">×</button>
+        </header>
+
+        <p v-if="groupSearchResults.length === 0" class="group-modal-empty">Группы не найдены.</p>
+        <div v-else class="group-modal-list" aria-live="polite">
+          <article v-for="group in groupSearchResults" :key="group.groupId" class="group-modal-row">
+            <div class="group-modal-details">
+              <strong>{{ group.groupName }}</strong>
+              <span class="group-privacy-badge" :class="{ private: group.isPrivate }">
+                {{ group.isPrivate ? 'Приватная' : 'Открытая' }}
+              </span>
+            </div>
+            <button type="button" :disabled="isGroupJoinPending(group.groupId)" @click="selectGroupToJoin(group)">
+              {{ group.isPrivate ? 'Выбрать' : 'Вступить' }}
+            </button>
+          </article>
+        </div>
+
+        <form v-if="selectedJoinGroup" class="private-join-form" @submit.prevent="joinSelectedGroup">
+          <label for="join-group-password">Пароль группы «{{ selectedJoinGroup.groupName }}»</label>
+          <input
+            id="join-group-password"
+            v-model="joinGroupPassword"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Введите пароль"
+            autofocus
+          />
+          <div class="private-join-actions">
+            <button type="submit" :disabled="!joinGroupPassword || isGroupJoinPending(selectedJoinGroup.groupId)">Вступить в группу</button>
+            <button type="button" @click="cancelGroupSelection">Отмена</button>
+          </div>
+        </form>
+
+        <p v-if="groupWindowError" class="group-modal-error" role="alert">{{ groupWindowError }}</p>
+      </section>
+    </div>
   </div>
 </template>

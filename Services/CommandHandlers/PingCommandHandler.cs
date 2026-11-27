@@ -7,20 +7,23 @@ namespace MessagingServer.Services.CommandHandlers;
 /// Confirms that a registered WebSocket connection is still responsive.
 /// </summary>
 public sealed class PingCommandHandler(ConnectionManager connections, UserActionLogger actionLogger)
-    : IMessageCommandHandler
+    : TypedMessageCommandHandler<EmptyProtocolPayload>(connections)
 {
-    public string CommandType => "PING";
+    public override string CommandType => "PING";
 
     /// <summary>
     /// Returns a correlated PONG for registered clients or an error before registration.
     /// </summary>
-    public async Task HandleAsync(WebSocket socket, ProtocolRequest request, CancellationToken cancellationToken)
+    protected override async Task HandleTypedAsync(
+        WebSocket socket,
+        ProtocolRequest<EmptyProtocolPayload> request,
+        CancellationToken cancellationToken)
     {
-        var connected = connections.TryGetUsername(socket, out var username);
+        var connected = Connections.TryGetUsername(socket, out var username);
         await actionLogger.LogCommandAsync(connected ? username : "unauthenticated", CommandType, request, cancellationToken);
         if (!connected)
         {
-            await connections.SendJsonAsync(
+            await Connections.SendJsonAsync(
                 socket,
                 new ProtocolEnvelope("ERROR", request.RequestId,
                     new ErrorResponse(ProtocolErrorCodes.NotConnected, "Connect before sending a ping.")),
@@ -28,7 +31,7 @@ public sealed class PingCommandHandler(ConnectionManager connections, UserAction
             return;
         }
 
-        await connections.SendJsonAsync(
+        await Connections.SendJsonAsync(
             socket,
             new ProtocolEnvelope("PONG", request.RequestId, new
             {

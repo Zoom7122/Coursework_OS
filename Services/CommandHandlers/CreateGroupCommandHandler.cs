@@ -10,20 +10,20 @@ namespace MessagingServer.Services.CommandHandlers;
 public sealed class CreateGroupCommandHandler(
     ConnectionManager connections,
     GroupManager groups,
-    UserActionLogger actionLogger) : IMessageCommandHandler
+    UserActionLogger actionLogger) : TypedMessageCommandHandler<CreateGroupPayload>(connections)
 {
     /// <inheritdoc />
-    public string CommandType => "CREATE_GROUP";
+    public override string CommandType => "CREATE_GROUP";
 
     /// <summary>
-    /// Validates the requester and creates the requested group.
+    /// Validates the requester and creates a named group with a server-generated identifier.
     /// </summary>
-    public async Task HandleAsync(
+    protected override async Task HandleTypedAsync(
         WebSocket socket,
-        ProtocolRequest request,
+        ProtocolRequest<CreateGroupPayload> request,
         CancellationToken cancellationToken)
     {
-        var isConnected = connections.TryGetUsername(socket, out var username);
+        var isConnected = Connections.TryGetUsername(socket, out var username);
         await actionLogger.LogCommandAsync(
             isConnected ? username : "unauthenticated",
             CommandType,
@@ -36,22 +36,37 @@ public sealed class CreateGroupCommandHandler(
             return;
         }
 
-        var groupName = request.Payload.GroupName?.Trim();
+        var payload = request.Payload;
+        var groupName = payload.GroupName?.Trim();
         if (string.IsNullOrWhiteSpace(groupName))
         {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "Group name is required.", cancellationToken);
             return;
         }
 
-        if (!groups.TryCreateGroup(groupName, username, out var errorCode, out var error))
+        if (payload.IsPrivate is not bool isPrivate)
         {
-            await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "isPrivate is required.", cancellationToken);
             return;
         }
 
-        await connections.SendJsonAsync(
+        if (isPrivate && (!payload.IsPasswordSpecified || string.IsNullOrEmpty(payload.Password)))
+        {
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupPasswordRequired, "Group password is required.", cancellationToken);
+            return;
+        }
+
+        if (!isPrivate && (!payload.IsPasswordSpecified || payload.Password is not null))
+        {
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.InvalidPayload, "Password must be present and null for a public group.", cancellationToken);
+            return;
+        }
+
+        var createdGroup = groups.CreateGroup(groupName, isPrivate, payload.Password, username);
+
+        await Connections.SendJsonAsync(
             socket,
-            new ProtocolEnvelope("GROUP_CREATED", request.RequestId, new GroupMembershipResponse(groupName)),
+            new ProtocolEnvelope("GROUP_CREATED", request.RequestId, createdGroup),
             cancellationToken);
     }
 
@@ -64,5 +79,5 @@ public sealed class CreateGroupCommandHandler(
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
+        Connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 }

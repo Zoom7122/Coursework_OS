@@ -73,6 +73,12 @@ public sealed class ConnectionManager
         _usersBySocket.TryGetValue(socket, out user!);
 
     /// <summary>
+    /// Finds an active user by the session UUID issued for its WebSocket connection.
+    /// </summary>
+    public bool TryGetUser(Guid userId, out ConnectedUser user) =>
+        _usersById.TryGetValue(userId, out user!);
+
+    /// <summary>
     /// Finds the active WebSocket connection for a username.
     /// </summary>
     public bool TryGetConnection(string username, out WebSocket socket)
@@ -140,7 +146,7 @@ public sealed class ConnectionManager
         ProtocolEnvelope response,
         CancellationToken cancellationToken)
     {
-        return _usersById.TryGetValue(userId, out var user)
+        return TryGetUser(userId, out var user)
             && await SendJsonAsync(user.Socket, response, cancellationToken);
     }
 

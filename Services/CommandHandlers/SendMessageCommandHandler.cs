@@ -10,21 +10,22 @@ namespace MessagingServer.Services.CommandHandlers;
 public sealed class SendMessageCommandHandler(
     ConnectionManager connections,
     BroadcastMessageCommandHandler broadcast,
+    MessageHistoryStore history,
     UserActionLogger actionLogger)
-    : IMessageCommandHandler
+    : TypedMessageCommandHandler<SendMessagePayload>(connections)
 {
     /// <inheritdoc />
-    public string CommandType => "SEND_MESSAGE";
+    public override string CommandType => "SEND_MESSAGE";
 
     /// <summary>
     /// Validates the sender, recipient, and content before forwarding the message.
     /// </summary>
-    public async Task HandleAsync(
+    protected override async Task HandleTypedAsync(
         WebSocket socket,
-        ProtocolRequest request,
+        ProtocolRequest<SendMessagePayload> request,
         CancellationToken cancellationToken)
     {
-        var isConnected = connections.TryGetUser(socket, out var sender);
+        var isConnected = Connections.TryGetUser(socket, out var sender);
         await actionLogger.LogCommandAsync(
             isConnected ? sender.Username : "unauthenticated",
             CommandType,
@@ -37,33 +38,38 @@ public sealed class SendMessageCommandHandler(
             return;
         }
 
-        if (!TryValidatePayload(request.Payload, out var recipientId, out var errorCode, out var error))
+        var payload = request.Payload;
+        if (!TryValidatePayload(payload, out var recipientId, out var errorCode, out var error))
         {
             await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
         var message = new ProtocolEnvelope("NEW_MESSAGE", null, new NewMessageResponse(
-            Guid.NewGuid(), sender.UserId, sender.Username, request.Payload.DeliveryMode!,
-            "TEXT", request.Payload.Content!, DateTime.UtcNow));
+            Guid.NewGuid(), new MessageSender(sender.UserId, sender.Username), payload.DeliveryMode!,
+            "TEXT", payload.Content!, DateTime.UtcNow));
 
-        if (request.Payload.DeliveryMode == "BROADCAST")
+        if (payload.DeliveryMode == "BROADCAST")
         {
             await broadcast.HandleAsync(socket, message, cancellationToken);
             return;
         }
 
-        if (!await connections.SendToUserAsync(recipientId!.Value, message, cancellationToken))
+        if (!Connections.TryGetUser(recipientId!.Value, out var recipient)
+            || !await Connections.SendToUserAsync(recipientId.Value, message, cancellationToken))
         {
             await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.UserNotFound, "User not found.", cancellationToken);
+            return;
         }
+
+        history.AddDirect(sender.Username, recipient.Username, (NewMessageResponse)message.Payload);
     }
 
     /// <summary>
     /// Checks the delivery mode, recipient, and supported text content for a message.
     /// </summary>
     private static bool TryValidatePayload(
-        ProtocolPayload payload, out Guid? recipientId, out string errorCode, out string error)
+        SendMessagePayload payload, out Guid? recipientId, out string errorCode, out string error)
     {
         recipientId = null;
         if (payload.DeliveryMode is not ("DIRECT" or "BROADCAST"))
@@ -118,5 +124,5 @@ public sealed class SendMessageCommandHandler(
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
+        Connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 }

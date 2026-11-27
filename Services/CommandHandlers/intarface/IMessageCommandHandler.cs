@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Text.Json;
 using MessagingServer.Models.Protocols;
 
 namespace MessagingServer.Services.CommandHandlers;
@@ -18,6 +19,6 @@ public interface IMessageCommandHandler
     /// </summary>
     Task HandleAsync(
         WebSocket socket,
-        ProtocolRequest request,
+        ProtocolRequest<JsonElement> request,
         CancellationToken cancellationToken);
 }

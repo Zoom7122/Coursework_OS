@@ -53,46 +53,86 @@ public sealed class UserActionLogger
     /// <summary>
     /// Logs a command and its non-secret fields without recording the supplied password.
     /// </summary>
-    public Task LogCommandAsync(
+    public Task LogCommandAsync<T>(
         string username,
         string commandType,
-        ProtocolRequest request,
+        ProtocolRequest<T> request,
         CancellationToken cancellationToken)
     {
+        object? payload = request.Payload;
         var action = new Dictionary<string, object?>
         {
             ["type"] = commandType,
             ["requestId"] = request.RequestId
         };
 
-        if (commandType == "CONNECT" && request.Payload.Username is not null)
+        if (payload is ConnectPayload connect && connect.Username is not null)
         {
-            action["requestedUsername"] = request.Payload.Username;
+            action["requestedUsername"] = connect.Username;
         }
 
-        if (request.Payload.RecipientId is not null)
+        if (payload is CreateUserPayload createUser && createUser.Username is not null)
         {
-            action["recipientId"] = request.Payload.RecipientId;
+            action["requestedUsername"] = createUser.Username;
         }
 
-        if (request.Payload.DeliveryMode is not null)
+        if (payload is CreateGroupPayload createGroup)
         {
-            action["deliveryMode"] = request.Payload.DeliveryMode;
+            action["groupName"] = createGroup.GroupName;
+            action["isPrivate"] = createGroup.IsPrivate;
         }
 
-        if (request.Payload.ContentType is not null)
+        if (payload is FindGroupsPayload findGroups)
         {
-            action["contentType"] = request.Payload.ContentType;
+            action["name"] = findGroups.Name;
+            action["offset"] = findGroups.Offset;
         }
 
-        if (request.Payload.GroupName is not null)
+        if (payload is SendMessagePayload message && message.RecipientId is not null)
         {
-            action["groupName"] = request.Payload.GroupName;
+            action["recipientId"] = message.RecipientId;
         }
 
-        if (request.Payload.Content is not null && (request.Payload.ContentType is null or "TEXT"))
+        if (payload is SendMessagePayload delivery && delivery.DeliveryMode is not null)
         {
-            action["content"] = request.Payload.Content;
+            action["deliveryMode"] = delivery.DeliveryMode;
+        }
+
+        if (payload is SendMessagePayload contentType && contentType.ContentType is not null)
+        {
+            action["contentType"] = contentType.ContentType;
+        }
+
+        if (payload is GroupIdPayload groupRequest)
+        {
+            action["groupId"] = groupRequest.GroupId;
+        }
+
+        if (payload is JoinGroupPayload joinGroup)
+        {
+            action["groupId"] = joinGroup.GroupId;
+        }
+
+        if (payload is GetHistoryPayload history)
+        {
+            action["conversationType"] = history.ConversationType;
+            action["peerUsername"] = history.PeerUsername;
+            action["groupId"] = history.GroupId;
+            action["offset"] = history.Offset;
+            action["limit"] = history.Limit;
+        }
+
+        if (payload is SendMessagePayload textMessage
+            && textMessage.Content is not null
+            && (textMessage.ContentType is null or "TEXT"))
+        {
+            action["content"] = textMessage.Content;
+        }
+
+        if (payload is SendGroupMessagePayload groupMessage)
+        {
+            action["groupId"] = groupMessage.GroupId;
+            action["content"] = groupMessage.Content;
         }
 
         return LogAsync(username, action, cancellationToken);

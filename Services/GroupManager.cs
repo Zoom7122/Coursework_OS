@@ -3,35 +3,48 @@ using MessagingServer.Models.Protocols;
 namespace MessagingServer.Services;
 
 /// <summary>
-/// Stores group membership in memory and protects changes from concurrent requests.
+/// Stores group identifiers, names, privacy settings, and memberships in memory.
 /// </summary>
 public sealed class GroupManager
 {
-    private readonly Dictionary<string, HashSet<string>> _groups = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, GroupRecord> _groups = new();
     private readonly object _groupsLock = new();
 
     /// <summary>
-    /// Creates a group and adds its creator as the first member.
+    /// Creates a group with a server-generated identifier and registers its creator.
     /// </summary>
-    public bool TryCreateGroup(
-        string groupName,
-        string creator,
-        out string errorCode,
-        out string error)
+    public GroupSummary CreateGroup(string groupName, bool isPrivate, string? password, string creator)
     {
+        var passwordHash = isPrivate ? PasswordHashing.Hash(password!) : null;
         lock (_groupsLock)
         {
-            if (_groups.ContainsKey(groupName))
-            {
-                errorCode = ProtocolErrorCodes.GroupAlreadyExists;
-                error = "Group already exists.";
-                return false;
-            }
+            var groupId = CreateUniqueGroupId();
+            _groups.Add(groupId, new GroupRecord(
+                groupId,
+                groupName,
+                isPrivate,
+                passwordHash,
+                new HashSet<string>(StringComparer.Ordinal) { creator }));
+            return new GroupSummary(groupId, groupName, isPrivate);
+        }
+    }
 
-            _groups.Add(groupName, new HashSet<string>(StringComparer.Ordinal) { creator });
-            errorCode = string.Empty;
-            error = string.Empty;
-            return true;
+    /// <summary>
+    /// Returns all groups or those whose names contain the optional case-insensitive filter.
+    /// The offset is accepted for the protocol but is not applied to the results.
+    /// </summary>
+    public IReadOnlyList<GroupSummary> FindGroups(string? name, int offset)
+    {
+        _ = offset;
+        var filter = name?.Trim();
+
+        lock (_groupsLock)
+        {
+            return _groups.Values
+                .Where(group => string.IsNullOrEmpty(filter)
+                    || group.GroupName.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                .Select(group => new GroupSummary(group.GroupId, group.GroupName, group.IsPrivate))
+                .ToArray();
         }
     }
 
@@ -39,21 +52,53 @@ public sealed class GroupManager
     /// Adds a user to an existing group; joining an existing membership is idempotent.
     /// </summary>
     public bool TryJoinGroup(
-        string groupName,
+        Guid groupId,
         string username,
+        string? password,
+        bool passwordSpecified,
         out string errorCode,
         out string error)
     {
         lock (_groupsLock)
         {
-            if (!_groups.TryGetValue(groupName, out var members))
+            if (!_groups.TryGetValue(groupId, out var group))
             {
                 errorCode = ProtocolErrorCodes.GroupNotFound;
                 error = "Group not found.";
                 return false;
             }
 
-            members.Add(username);
+            if (!passwordSpecified)
+            {
+                errorCode = group.IsPrivate
+                    ? ProtocolErrorCodes.GroupPasswordRequired
+                    : ProtocolErrorCodes.InvalidPayload;
+                error = group.IsPrivate ? "Group password is required." : "Password must be present and null for a public group.";
+                return false;
+            }
+
+            if (group.IsPrivate && string.IsNullOrEmpty(password))
+            {
+                errorCode = ProtocolErrorCodes.GroupPasswordRequired;
+                error = "Group password is required.";
+                return false;
+            }
+
+            if (group.IsPrivate && !PasswordHashing.Verify(password!, group.PasswordHash))
+            {
+                errorCode = ProtocolErrorCodes.InvalidGroupPassword;
+                error = "Invalid group password.";
+                return false;
+            }
+
+            if (!group.IsPrivate && password is not null)
+            {
+                errorCode = ProtocolErrorCodes.InvalidPayload;
+                error = "Password must be null for a public group.";
+                return false;
+            }
+
+            group.Members.Add(username);
             errorCode = string.Empty;
             error = string.Empty;
             return true;
@@ -64,30 +109,30 @@ public sealed class GroupManager
     /// Removes a user from a group and deletes the group when it becomes empty.
     /// </summary>
     public bool TryLeaveGroup(
-        string groupName,
+        Guid groupId,
         string username,
         out string errorCode,
         out string error)
     {
         lock (_groupsLock)
         {
-            if (!_groups.TryGetValue(groupName, out var members))
+            if (!_groups.TryGetValue(groupId, out var group))
             {
                 errorCode = ProtocolErrorCodes.GroupNotFound;
                 error = "Group not found.";
                 return false;
             }
 
-            if (!members.Remove(username))
+            if (!group.Members.Remove(username))
             {
                 errorCode = ProtocolErrorCodes.NotGroupMember;
                 error = "You are not a member of this group.";
                 return false;
             }
 
-            if (members.Count == 0)
+            if (group.Members.Count == 0)
             {
-                _groups.Remove(groupName);
+                _groups.Remove(groupId);
             }
 
             errorCode = string.Empty;
@@ -97,10 +142,10 @@ public sealed class GroupManager
     }
 
     /// <summary>
-    /// Returns a safe snapshot of a group after confirming the sender is a member.
+    /// Returns a safe membership snapshot after confirming the sender belongs to the group.
     /// </summary>
     public bool TryGetMembers(
-        string groupName,
+        Guid groupId,
         string username,
         out IReadOnlyList<string> members,
         out string errorCode,
@@ -108,7 +153,7 @@ public sealed class GroupManager
     {
         lock (_groupsLock)
         {
-            if (!_groups.TryGetValue(groupName, out var groupMembers))
+            if (!_groups.TryGetValue(groupId, out var group))
             {
                 members = Array.Empty<string>();
                 errorCode = ProtocolErrorCodes.GroupNotFound;
@@ -116,7 +161,7 @@ public sealed class GroupManager
                 return false;
             }
 
-            if (!groupMembers.Contains(username))
+            if (!group.Members.Contains(username))
             {
                 members = Array.Empty<string>();
                 errorCode = ProtocolErrorCodes.NotGroupMember;
@@ -124,10 +169,32 @@ public sealed class GroupManager
                 return false;
             }
 
-            members = groupMembers.ToArray();
+            members = group.Members.ToArray();
             errorCode = string.Empty;
             error = string.Empty;
             return true;
         }
     }
+
+    /// <summary>
+    /// Generates a group identifier that does not already exist in the in-memory store.
+    /// </summary>
+    private Guid CreateUniqueGroupId()
+    {
+        Guid groupId;
+        do
+        {
+            groupId = Guid.NewGuid();
+        }
+        while (_groups.ContainsKey(groupId));
+
+        return groupId;
+    }
+
+    private sealed record GroupRecord(
+        Guid GroupId,
+        string GroupName,
+        bool IsPrivate,
+        string? PasswordHash,
+        HashSet<string> Members);
 }

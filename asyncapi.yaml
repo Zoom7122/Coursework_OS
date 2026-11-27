@@ -1,0 +1,1394 @@
+asyncapi: 3.1.0
+info:
+  title: Messaging Server WebSocket Protocol
+  version: '1.0.0'
+  description: |
+    Спецификация WebSocket-протокола v1 сервера обмена сообщениями. Клиент передаёт
+    текстовые JSON-сообщения на `ws://localhost:5000/ws`. Все сообщения содержат
+    оболочку `version`, `type`, `requestId` и `payload`; `requestId` — непустой UUID,
+    по которому клиент сопоставляет ответ с запросом. Для независимых уведомлений
+    сервера `requestId` равен null.
+
+    Для входа клиент отправляет `CONNECT`; для создания учётной записи —
+    `CREATE_USER`, затем автоматически отправляет `CONNECT`. `userId` относится
+    только к текущему WebSocket-соединению. Пользователи, группы, членства и
+    история личных и групповых сообщений хранятся в памяти процесса до перезапуска.
+    Сервер
+    принимает JSON-текстовые сообщения размером не более 64 КиБ и закрывает
+    соединение после 45 секунд без входящих сообщений.
+
+    Пароли пользователей и приватных групп хранятся как солёные PBKDF2-SHA256-хеши;
+    пароли не возвращаются клиентам и не записываются в аудит-журнал. Сообщения
+    `BROADCAST` доставляются подключённым клиентам и в историю не сохраняются.
+    Аудит-журнал приложения хранится в `logs/user-actions.log`.
+defaultContentType: application/json
+servers:
+  local:
+    host: localhost:5000
+    pathname: /ws
+    protocol: ws
+    description: Локальная точка WebSocket-подключения приложения. После WebSocket handshake команды передаются 
+      текстовыми JSON-сообщениями.
+channels:
+  messaging:
+    address: /ws
+    servers:
+      - $ref: '#/servers/local'
+    description: |
+      Двунаправленное соединение для команд и уведомлений. Каждое сообщение —
+      один JSON-объект в текстовом WebSocket-сообщении; сервер собирает
+      фрагментированные WebSocket-сообщения перед разбором. Бинарные сообщения
+      не поддерживаются. Максимальный размер JSON-сообщения — 64 КиБ. Если сервер
+      не получает от клиента ни одного сообщения 45 секунд, он закрывает соединение.
+    messages:
+      connect:
+        name: CONNECT
+        title: Подключение пользователя
+        description: |
+          Команда должна быть первой для регистрации WebSocket-соединения.
+          Проверяет username/password по существующим учётным записям. При успехе
+          сервер выдаёт временный userId для активного соединения и возвращает
+          CONNECT_ACK. Это не создаёт новую учётную запись. Пустое после обрезки
+          username, пустой password, неверные учётные данные и уже занятое имя
+          возвращают соответствующий ERROR; при неверных учётных данных сервер
+          после ответа закрывает соединение со статусом Policy Violation.
+        payload:
+          $ref: '#/components/schemas/ConnectRequest'
+        examples:
+          - name: connect
+            summary: Вход с существующей учётной записью
+            payload:
+              version: 1
+              type: CONNECT
+              requestId: 7979f1f5-0d85-4120-80f5-d9dd40e6b7a0
+              payload:
+                username: vlad
+                password: example-password
+      createUser:
+        name: CREATE_USER
+        title: Создание учётной записи
+        description: |
+          Создаёт учётную запись в памяти процесса. Username обрезается по краям;
+          пустое имя или пароль отклоняются. Имена сравниваются с учётом регистра;
+          повторное имя возвращает USERNAME_TAKEN. Пароль хранится только в виде
+          солёного хеша. USER_CREATED подтверждает username, после чего клиент
+          выполняет CONNECT. Зарегистрированные учётные записи исчезают при перезапуске.
+        payload:
+          $ref: '#/components/schemas/CreateUserRequest'
+        examples:
+          - name: createUser
+            summary: Запрос регистрации
+            payload:
+              version: 1
+              type: CREATE_USER
+              requestId: 6112bf88-1375-43c3-a9a3-3ab6fddc19fd
+              payload:
+                username: new-user
+                password: example-password
+      ping:
+        name: PING
+        title: Проверка соединения
+        description: |
+          После CONNECT проверяет активную сессию; успешный запрос получает
+          коррелированный PONG. Без CONNECT сервер возвращает NOT_CONNECTED.
+          Клиент Vue отправляет PING сразу после входа и затем каждые 15 секунд;
+          клиент закрывает соединение, если соответствующий PONG не приходит
+          за 10 секунд. Сервер закрывает соединение после 45 секунд без входящих
+          сообщений.
+        payload:
+          $ref: '#/components/schemas/PingRequest'
+        examples:
+          - name: ping
+            payload:
+              version: 1
+              type: PING
+              requestId: 20f62083-e2ad-48be-bd74-acb9c01ac28a
+              payload: {}
+      disconnect:
+        name: DISCONNECT
+        title: Отключение пользователя
+        description: |
+          Закрывает зарегистрированную сессию с нормальным WebSocket close status,
+          удаляет активное подключение и не отправляет прикладное подтверждение.
+          При обычном разрыве WebSocket сервер также удаляет регистрацию. Если
+          соединение не зарегистрировано, сервер возвращает NOT_CONNECTED.
+        payload:
+          $ref: '#/components/schemas/DisconnectRequest'
+        examples:
+          - name: disconnect
+            payload:
+              version: 1
+              type: DISCONNECT
+              requestId: 01bf7caf-7682-465f-9fb3-e6fa27fd0a4d
+              payload: {}
+      sendMessage:
+        name: SEND_MESSAGE
+        title: Отправка личного или широковещательного сообщения
+        description: |
+          DIRECT доставляет сообщение активному соединению recipientId; BROADCAST
+          доставляет сообщение всем остальным активным соединениям. Для DIRECT
+          recipientId должен быть непустым UUID, для BROADCAST он обязателен и
+          равен null. Поддерживается только contentType TEXT. При успехе отдельного
+          ответа отправителю нет: адресат DIRECT или все остальные активные
+          соединения при BROADCAST получают NEW_MESSAGE с requestId null.
+          Неактивный DIRECT-получатель
+          приводит к USER_NOT_FOUND.
+        payload:
+          $ref: '#/components/schemas/SendMessageRequest'
+        examples:
+          - name: directText
+            summary: Личное текстовое сообщение
+            payload:
+              version: 1
+              type: SEND_MESSAGE
+              requestId: 56b5258c-07a0-4e86-9dc8-00f3c749f2de
+              payload:
+                recipientId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                deliveryMode: DIRECT
+                contentType: TEXT
+                content: Привет!
+          - name: broadcastText
+            summary: Широковещательное текстовое сообщение
+            payload:
+              version: 1
+              type: SEND_MESSAGE
+              requestId: 9eaf4b68-f378-4b22-86b7-33e262c5d9b7
+              payload:
+                recipientId:
+                deliveryMode: BROADCAST
+                contentType: TEXT
+                content: Всем привет!
+      createGroup:
+        name: CREATE_GROUP
+        title: Создание группы
+        description: |
+          Требует зарегистрированного соединения. Клиент передаёт groupName, isPrivate и password.
+          Сервер обрезает пробелы по краям имени и отклоняет пустое имя. Для приватной группы
+          (isPrivate: true) требуется непустой пароль; для открытой группы (isPrivate: false)
+          password обязательно равен null. При отсутствующем или пустом пароле приватной группы
+          сервер возвращает GROUP_PASSWORD_REQUIRED, при иных недопустимых данных — INVALID_PAYLOAD.
+          Сервер генерирует groupId, хранит имя, признак приватности и хеш пароля (если есть).
+          Создатель сразу становится участником. GROUP_CREATED возвращает groupId, groupName и
+          isPrivate, но не пароль.
+        payload:
+          $ref: '#/components/schemas/CreateGroupRequest'
+        examples:
+          - name: createGroup
+            payload:
+              version: 1
+              type: CREATE_GROUP
+              requestId: 96e1a4f0-2b4d-4b6b-9b2d-f93d4db70f7e
+              payload:
+                groupName: Учебная группа
+                isPrivate: true
+                password: example-group-password
+            summary: Создание приватной группы
+          - name: createPublicGroup
+            summary: Создание открытой группы
+            payload:
+              version: 1
+              type: CREATE_GROUP
+              requestId: 0347136d-08b1-48aa-9d60-22ba77f363a2
+              payload:
+                groupName: Общий чат
+                isPrivate: false
+                password:
+      findGroups:
+        name: FIND_GROUPS
+        title: Поиск групп
+        description: |
+          Требует зарегистрированного соединения. name может отсутствовать, быть
+          null, пустой строкой или состоять из пробелов; в этих случаях сервер
+          возвращает все группы. Иначе name обрезается по краям и применяется как
+          подстрока без учёта регистра. offset обязателен, имеет тип int32 и
+          передаётся бизнес-логике, но не используется для пропуска групп.
+        payload:
+          $ref: '#/components/schemas/FindGroupsRequest'
+        examples:
+          - name: findAllGroups
+            summary: Получить все группы
+            payload:
+              version: 1
+              type: FIND_GROUPS
+              requestId: 56b5258c-07a0-4e86-9dc8-00f3c749f2de
+              payload:
+                name: ''
+                offset: 0
+          - name: findGroupsByName
+            summary: Фильтр по имени или его части
+            payload:
+              version: 1
+              type: FIND_GROUPS
+              requestId: 8f1938d3-949e-46ac-b331-8162751bbed7
+              payload:
+                name: учеб
+                offset: 10
+      joinGroup:
+        name: JOIN_GROUP
+        title: Вступление в группу
+        description: |
+          Требует зарегистрированного соединения и существующую группу. Поле password обязательно:
+          для открытой группы передаётся null, для приватной — непустой пароль.
+          Сервер определяет приватность по сохранённой группе. При отсутствии или пустом пароле
+          приватной группы возвращает GROUP_PASSWORD_REQUIRED, при неверном — INVALID_GROUP_PASSWORD.
+          Для открытой группы ненулевой password приводит к INVALID_PAYLOAD. После успешной
+          проверки добавление уже состоящего в группе пользователя идемпотентно; успех возвращает
+          GROUP_JOINED с groupId. Членство привязано к username и сохраняется после отключения;
+          оно прекращается при LEAVE_GROUP или удалении пустой группы.
+        payload:
+          $ref: '#/components/schemas/JoinGroupRequest'
+        examples:
+          - name: joinGroup
+            payload:
+              version: 1
+              type: JOIN_GROUP
+              requestId: bbe06bf3-43b2-44c8-914c-c28c9828a776
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                password: example-group-password
+            summary: Вступление в приватную группу
+          - name: joinPublicGroup
+            summary: Вступление в открытую группу
+            payload:
+              version: 1
+              type: JOIN_GROUP
+              requestId: 699c9d97-8b02-4983-8111-49b791c65f96
+              payload:
+                groupId: e724c6fd-78b2-4432-90cb-97f56b8ec812
+                password:
+      leaveGroup:
+        name: LEAVE_GROUP
+        title: Выход из группы
+        description: |
+          Требует зарегистрированного соединения, существующей группы и членства
+          пользователя в ней. Успех возвращает GROUP_LEFT с groupId. Если после
+          выхода группа остаётся без участников, сервер удаляет её.
+        payload:
+          $ref: '#/components/schemas/LeaveGroupRequest'
+        examples:
+          - name: leaveGroup
+            payload:
+              version: 1
+              type: LEAVE_GROUP
+              requestId: 9b22a7ef-2151-427f-8860-5f7bd8eab3a1
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+      sendGroupMessage:
+        name: SEND_GROUP_MESSAGE
+        title: Отправка сообщения в группу
+        description: |
+          Требует зарегистрированного соединения, существующей группы и членства отправителя.
+          Если отправитель не является участником, сервер возвращает ERROR с кодом NOT_GROUP_MEMBER
+          и исходным requestId, не рассылая сообщение. Принимает строку content (пустая строка допустима),
+          отправляет GROUP_MESSAGE всем активным соединениям участников, включая отправителя.
+          Успех не подтверждается отдельным ответом; у группового уведомления requestId равен null.
+        payload:
+          $ref: '#/components/schemas/SendGroupMessageRequest'
+        examples:
+          - name: sendGroupMessage
+            payload:
+              version: 1
+              type: SEND_GROUP_MESSAGE
+              requestId: 214e68bd-f356-4b73-9c88-390672b723c3
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                content: Сообщение участникам группы
+      getHistory:
+        name: GET_HISTORY
+        title: Запрос истории сообщений
+        description: |
+          Требует зарегистрированного соединения. Для DIRECT передаётся peerUsername,
+          для GROUP — groupId; offset должен быть неотрицательным, limit — от 1 до 100.
+          offset: 0 возвращает последние сообщения, последующие страницы по возрастанию
+          offset содержат более ранние сообщения. Каждая страница внутри отсортирована
+          от старых сообщений к новым. История группы доступна только её текущим участникам.
+          После удаления группы история остаётся в RAM, но группа и её история недоступны
+          через GET_HISTORY. BROADCAST в историю не входит.
+        payload:
+          $ref: '#/components/schemas/GetHistoryRequest'
+        examples:
+          - name: directHistory
+            summary: Последняя страница личной переписки
+            payload:
+              version: 1
+              type: GET_HISTORY
+              requestId: 28f9b178-b3d5-4be6-9928-aeb9468e83c2
+              payload:
+                conversationType: DIRECT
+                peerUsername: alisa
+                offset: 0
+                limit: 50
+          - name: groupHistory
+            summary: Страница истории группы
+            payload:
+              version: 1
+              type: GET_HISTORY
+              requestId: f5131c1e-1f5a-4d03-88d8-2fe37a0fe33a
+              payload:
+                conversationType: GROUP
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                offset: 0
+                limit: 50
+      connectAck:
+        name: CONNECT_ACK
+        title: Подтверждение подключения
+        description: Коррелированный успешный ответ CONNECT; userId действует только до завершения этого подключения.
+        payload:
+          $ref: '#/components/schemas/ConnectAck'
+        examples:
+          - name: connectAck
+            payload:
+              version: 1
+              type: CONNECT_ACK
+              requestId: 7979f1f5-0d85-4120-80f5-d9dd40e6b7a0
+              payload:
+                userId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                username: vlad
+                connectedAt: '2026-11-24T18:00:00Z'
+      userCreated:
+        name: USER_CREATED
+        title: Подтверждение создания учётной записи
+        description: |
+          Коррелированный ответ CREATE_USER. Содержит username; клиент автоматически
+          отправляет CONNECT. Пароль в ответ не включается.
+        payload:
+          $ref: '#/components/schemas/UserCreated'
+        examples:
+          - name: userCreated
+            payload:
+              version: 1
+              type: USER_CREATED
+              requestId: 6112bf88-1375-43c3-a9a3-3ab6fddc19fd
+              payload:
+                username: new-user
+      pong:
+        name: PONG
+        title: Ответ на проверку соединения
+        description: Коррелированный ответ с временем сервера UTC и повторённым requestId в поле userReuestId (написание
+          поля сохранено как в протоколе).
+        payload:
+          $ref: '#/components/schemas/Pong'
+        examples:
+          - name: pong
+            payload:
+              version: 1
+              type: PONG
+              requestId: 20f62083-e2ad-48be-bd74-acb9c01ac28a
+              payload:
+                serverTime: '2026-11-24T18:00:00Z'
+                userReuestId: 20f62083-e2ad-48be-bd74-acb9c01ac28a
+      newMessage:
+        name: NEW_MESSAGE
+        title: Полученное личное или широковещательное сообщение
+        description: Независимое уведомление с requestId null. messageId и sentAt создаёт сервер; sender содержит userId
+          активного соединения и username.
+        payload:
+          $ref: '#/components/schemas/NewMessage'
+        examples:
+          - name: newMessage
+            payload:
+              version: 1
+              type: NEW_MESSAGE
+              requestId:
+              payload:
+                messageId: a0d16bb4-895a-4a4d-a48e-209e16f95e6b
+                sender:
+                  userId: 4970d614-53fe-4da8-a9d1-87632410fcc0
+                  username: vlad
+                deliveryMode: DIRECT
+                contentType: TEXT
+                content: Привет!
+                sentAt: '2026-11-24T18:00:00Z'
+      groupCreated:
+        name: GROUP_CREATED
+        title: Подтверждение создания группы
+        description: Коррелированный ответ; содержит ID, имя группы и isPrivate. Пароль не возвращается.
+        payload:
+          $ref: '#/components/schemas/GroupCreated'
+        examples:
+          - name: groupCreated
+            payload:
+              version: 1
+              type: GROUP_CREATED
+              requestId: 96e1a4f0-2b4d-4b6b-9b2d-f93d4db70f7e
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                groupName: Учебная группа
+                isPrivate: true
+          - name: publicGroupCreated
+            summary: Подтверждение создания открытой группы
+            payload:
+              version: 1
+              type: GROUP_CREATED
+              requestId: 0347136d-08b1-48aa-9d60-22ba77f363a2
+              payload:
+                groupId: e724c6fd-78b2-4432-90cb-97f56b8ec812
+                groupName: Общий чат
+                isPrivate: false
+      groupsFound:
+        name: GROUPS_FOUND
+        title: Результат поиска групп
+        description: Коррелированный ответ; открытые и приватные группы содержат groupId, groupName и isPrivate. Пароли 
+          не возвращаются.
+        payload:
+          $ref: '#/components/schemas/GroupsFound'
+        examples:
+          - name: groupsFound
+            payload:
+              version: 1
+              type: GROUPS_FOUND
+              requestId: 56b5258c-07a0-4e86-9dc8-00f3c749f2de
+              payload:
+                groups:
+                  - groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                    groupName: Учебная группа
+                    isPrivate: true
+                  - groupId: e724c6fd-78b2-4432-90cb-97f56b8ec812
+                    groupName: Общий чат
+                    isPrivate: false
+      groupJoined:
+        name: GROUP_JOINED
+        title: Подтверждение вступления в группу
+        description: Коррелированный ответ с ID группы, в которую вошёл пользователь.
+        payload:
+          $ref: '#/components/schemas/GroupJoined'
+        examples:
+          - name: groupJoined
+            payload:
+              version: 1
+              type: GROUP_JOINED
+              requestId: bbe06bf3-43b2-44c8-914c-c28c9828a776
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+          - name: publicGroupJoined
+            summary: Подтверждение вступления в открытую группу
+            payload:
+              version: 1
+              type: GROUP_JOINED
+              requestId: 699c9d97-8b02-4983-8111-49b791c65f96
+              payload:
+                groupId: e724c6fd-78b2-4432-90cb-97f56b8ec812
+      groupLeft:
+        name: GROUP_LEFT
+        title: Подтверждение выхода из группы
+        description: Коррелированный ответ с ID группы, из которой вышёл пользователь.
+        payload:
+          $ref: '#/components/schemas/GroupLeft'
+        examples:
+          - name: groupLeft
+            payload:
+              version: 1
+              type: GROUP_LEFT
+              requestId: 9b22a7ef-2151-427f-8860-5f7bd8eab3a1
+              payload:
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+      groupMessage:
+        name: GROUP_MESSAGE
+        title: Полученное сообщение группы
+        description: Независимое уведомление с requestId null. sender содержит userId активного соединения и username; 
+          messageId и sentAt генерирует сервер, contentType равен TEXT.
+        payload:
+          $ref: '#/components/schemas/GroupMessage'
+        examples:
+          - name: groupMessage
+            payload:
+              version: 1
+              type: GROUP_MESSAGE
+              requestId:
+              payload:
+                messageId: 4cdd422d-ef3c-4bcf-9e0f-f3ff78463b91
+                sender:
+                  userId: 4970d614-53fe-4da8-a9d1-87632410fcc0
+                  username: vlad
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                contentType: TEXT
+                content: Сообщение участникам группы
+                sentAt: '2026-11-24T18:00:00Z'
+      messageHistory:
+        name: MESSAGE_HISTORY
+        title: Страница истории сообщений
+        description: |
+          Коррелированный ответ GET_HISTORY. Для DIRECT messages содержит элементы
+          формата NEW_MESSAGE; для GROUP — элементы формата GROUP_MESSAGE. Элементы
+          отсортированы от старых к новым; hasMore сообщает, доступны ли ещё более ранние сообщения.
+        payload:
+          $ref: '#/components/schemas/MessageHistory'
+        examples:
+          - name: directHistoryPage
+            payload:
+              version: 1
+              type: MESSAGE_HISTORY
+              requestId: 28f9b178-b3d5-4be6-9928-aeb9468e83c2
+              payload:
+                conversationType: DIRECT
+                peerUsername: alisa
+                messages:
+                  - messageId: a0d16bb4-895a-4a4d-a48e-209e16f95e6b
+                    sender:
+                      userId: 4970d614-53fe-4da8-a9d1-87632410fcc0
+                      username: vlad
+                    deliveryMode: DIRECT
+                    contentType: TEXT
+                    content: Привет!
+                    sentAt: '2026-11-24T18:00:00Z'
+                hasMore: false
+          - name: groupHistoryPage
+            payload:
+              version: 1
+              type: MESSAGE_HISTORY
+              requestId: f5131c1e-1f5a-4d03-88d8-2fe37a0fe33a
+              payload:
+                conversationType: GROUP
+                groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                messages:
+                  - messageId: 4cdd422d-ef3c-4bcf-9e0f-f3ff78463b91
+                    sender:
+                      userId: 4970d614-53fe-4da8-a9d1-87632410fcc0
+                      username: vlad
+                    groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                    contentType: TEXT
+                    content: Сообщение участникам группы
+                    sentAt: '2026-11-24T18:00:00Z'
+                hasMore: false
+      error:
+        name: ERROR
+        title: Ошибка протокола
+        description: |
+          Единый ответ об ошибке. Сохраняет requestId, если он был корректным и
+          доступным при разборе; для некорректного JSON, неверного или отсутствующего
+          requestId, бинарного кадра и слишком большого сообщения requestId равен null.
+        payload:
+          $ref: '#/components/schemas/Error'
+        examples:
+          - name: error
+            payload:
+              version: 1
+              type: ERROR
+              requestId: 56b5258c-07a0-4e86-9dc8-00f3c749f2de
+              payload:
+                code: USER_NOT_FOUND
+                message: User not found.
+          - name: notGroupMember
+            summary: Отправитель не состоит в группе
+            payload:
+              version: 1
+              type: ERROR
+              requestId: 214e68bd-f356-4b73-9c88-390672b723c3
+              payload:
+                code: NOT_GROUP_MEMBER
+                message: User is not a member of this group.
+          - name: groupPasswordRequired
+            summary: Не передан пароль приватной группы
+            payload:
+              version: 1
+              type: ERROR
+              requestId: 947230fd-1780-46f8-b80a-09fbe27d9351
+              payload:
+                code: GROUP_PASSWORD_REQUIRED
+                message: Group password is required.
+          - name: invalidGroupPassword
+            summary: Неверный пароль приватной группы
+            payload:
+              version: 1
+              type: ERROR
+              requestId: 29b0bd2e-baf2-4c34-afb4-ae9a6613597c
+              payload:
+                code: INVALID_GROUP_PASSWORD
+                message: Invalid group password.
+operations:
+  clientSends:
+    action: send
+    channel:
+      $ref: '#/channels/messaging'
+    title: Команды клиента
+    description: |
+      Команды, отправляемые клиентом через WebSocket-соединение. После CREATE_USER клиент отправляет CONNECT.
+    messages:
+      - $ref: '#/channels/messaging/messages/connect'
+      - $ref: '#/channels/messaging/messages/createUser'
+      - $ref: '#/channels/messaging/messages/ping'
+      - $ref: '#/channels/messaging/messages/disconnect'
+      - $ref: '#/channels/messaging/messages/sendMessage'
+      - $ref: '#/channels/messaging/messages/createGroup'
+      - $ref: '#/channels/messaging/messages/findGroups'
+      - $ref: '#/channels/messaging/messages/joinGroup'
+      - $ref: '#/channels/messaging/messages/leaveGroup'
+      - $ref: '#/channels/messaging/messages/sendGroupMessage'
+      - $ref: '#/channels/messaging/messages/getHistory'
+  clientReceives:
+    action: receive
+    channel:
+      $ref: '#/channels/messaging'
+    title: Ответы и уведомления сервера
+    description: |
+      Коррелированные ответы и независимые уведомления сервера.
+    messages:
+      - $ref: '#/channels/messaging/messages/connectAck'
+      - $ref: '#/channels/messaging/messages/userCreated'
+      - $ref: '#/channels/messaging/messages/pong'
+      - $ref: '#/channels/messaging/messages/newMessage'
+      - $ref: '#/channels/messaging/messages/groupCreated'
+      - $ref: '#/channels/messaging/messages/groupsFound'
+      - $ref: '#/channels/messaging/messages/groupJoined'
+      - $ref: '#/channels/messaging/messages/groupLeft'
+      - $ref: '#/channels/messaging/messages/groupMessage'
+      - $ref: '#/channels/messaging/messages/messageHistory'
+      - $ref: '#/channels/messaging/messages/error'
+components:
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      not:
+        const: '00000000-0000-0000-0000-000000000000'
+      description: Ненулевой UUID в строковом представлении.
+    RequestId:
+      type: string
+      format: uuid
+      not:
+        const: '00000000-0000-0000-0000-000000000000'
+      description: Непустой UUID запроса. Сервер копирует его в ответ; у независимых уведомлений requestId равен null.
+    RequestEnvelope:
+      type: object
+      description: Общая оболочка каждой клиентской команды протокола v1.
+      required:
+        - version
+        - type
+        - requestId
+        - payload
+      properties:
+        version:
+          type: integer
+          const: 1
+          description: Версия протокола. Сервер принимает только значение 1.
+        type:
+          type: string
+          description: Имя команды; сервер удаляет пробелы по краям и сопоставляет имя без учёта регистра.
+        requestId:
+          $ref: '#/components/schemas/RequestId'
+        payload:
+          type: object
+    ResponseEnvelope:
+      type: object
+      description: Общая оболочка ответа или уведомления сервера.
+      required:
+        - version
+        - type
+        - requestId
+        - payload
+      properties:
+        version:
+          type: integer
+          const: 1
+        type:
+          type: string
+        requestId:
+          anyOf:
+            - $ref: '#/components/schemas/RequestId'
+            - type: 'null'
+          description: UUID исходной команды для ответа; null для независимых уведомлений и некоторых ошибок разбора.
+        payload:
+          type: object
+    CorrelatedResponseEnvelope:
+      type: object
+      description: Оболочка серверного ответа, относящегося к конкретной команде.
+      required:
+        - version
+        - type
+        - requestId
+        - payload
+      properties:
+        version:
+          type: integer
+          const: 1
+        type:
+          type: string
+        requestId:
+          $ref: '#/components/schemas/RequestId'
+        payload:
+          type: object
+    EmptyPayload:
+      type: object
+      description: Пустой JSON-объект. Используется командами PING и DISCONNECT.
+    ConnectPayload:
+      type: object
+      description: Учётные данные одной из существующих учётных записей.
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Имя пользователя; сервер обрезает пробелы по краям, затем выполняет чувствительную к регистру 
+            проверку.
+        password:
+          type: string
+          minLength: 1
+          description: Пароль существующей учётной записи; сравнивается с учётными данными на сервере.
+    CreateUserPayload:
+      type: object
+      description: Учётные данные для создания новой записи пользователя в памяти процесса.
+      additionalProperties: false
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Имя пользователя. Сервер обрезает пробелы по краям и проверяет уникальность с учётом регистра.
+        password:
+          type: string
+          minLength: 1
+          description: Пароль новой учётной записи. Пароль не возвращается в подтверждении создания.
+    SendMessagePayload:
+      description: Полезная нагрузка SEND_MESSAGE для текста напрямую или широковещательно.
+      oneOf:
+        - type: object
+          required:
+            - recipientId
+            - deliveryMode
+            - contentType
+            - content
+          properties:
+            recipientId:
+              $ref: '#/components/schemas/Uuid'
+            deliveryMode:
+              type: string
+              const: DIRECT
+            contentType:
+              type: string
+              const: TEXT
+            content:
+              type: string
+              description: Текст сообщения. Пустая строка допустима; поле должно быть строкой.
+        - type: object
+          required:
+            - recipientId
+            - deliveryMode
+            - contentType
+            - content
+          properties:
+            recipientId:
+              type: 'null'
+            deliveryMode:
+              type: string
+              const: BROADCAST
+            contentType:
+              type: string
+              const: TEXT
+            content:
+              type: string
+              description: Текст сообщения. Пустая строка допустима; поле должно быть строкой.
+    CreateGroupPayload:
+      type: object
+      description: Имя, приватность и пароль новой группы. groupId генерирует сервер.
+      additionalProperties: false
+      required:
+        - groupName
+        - isPrivate
+        - password
+      properties:
+        groupName:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Имя группы. Сервер обрезает пробелы по краям и отклоняет пустое после обрезки значение.
+        isPrivate:
+          type: boolean
+          description: true — приватная группа, false — открытая.
+        password:
+          type:
+            - string
+            - 'null'
+          description: Непустой пароль приватной группы либо null для открытой.
+      oneOf:
+        - properties:
+            isPrivate:
+              const: true
+            password:
+              type: string
+              minLength: 1
+        - properties:
+            isPrivate:
+              const: false
+            password:
+              type: 'null'
+    FindGroupsPayload:
+      type: object
+      description: Фильтр по имени группы и обязательный offset.
+      required:
+        - offset
+      properties:
+        name:
+          type:
+            - string
+            - 'null'
+          description: Необязательное имя или подстрока. Отсутствующее, null, пустое или состоящее из пробелов значение 
+            возвращает все группы.
+        offset:
+          type: integer
+          format: int32
+          description: Обязательное целое int32. Передаётся бизнес-логике, но не используется для пропуска групп; 
+            отрицательные значения также не фильтруют результат.
+    GroupIdPayload:
+      type: object
+      description: Полезная нагрузка команды, работающей с одной группой.
+      required:
+        - groupId
+      properties:
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+    JoinGroupPayload:
+      type: object
+      description: ID группы и обязательное поле password. Сервер проверяет пароль в зависимости от приватности группы.
+      additionalProperties: false
+      required:
+        - groupId
+        - password
+      properties:
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        password:
+          type:
+            - string
+            - 'null'
+          minLength: 1
+          description: Непустой пароль приватной группы или null для открытой.
+    GetHistoryPayload:
+      type: object
+      description: Выбирает личную переписку или группу и страницу сообщений.
+      additionalProperties: false
+      required:
+        - conversationType
+        - offset
+        - limit
+      properties:
+        conversationType:
+          type: string
+          enum:
+            - DIRECT
+            - GROUP
+        peerUsername:
+          type: string
+          minLength: 1
+          description: Указывается для DIRECT; username сравнивается с учётом регистра.
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Число более новых сообщений, которые нужно пропустить, начиная с последнего сообщения.
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100
+      oneOf:
+        - required:
+            - peerUsername
+          properties:
+            conversationType:
+              const: DIRECT
+        - required:
+            - groupId
+          properties:
+            conversationType:
+              const: GROUP
+    SendGroupMessagePayload:
+      type: object
+      description: Идентификатор группы и текст для SEND_GROUP_MESSAGE.
+      required:
+        - groupId
+        - content
+      properties:
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        content:
+          type: string
+          description: Текст сообщения; пустая строка допустима, null или отсутствующее поле не допускается.
+    GroupSummary:
+      type: object
+      description: ID, имя и приватность группы. Пароль не раскрывается.
+      required:
+        - groupId
+        - groupName
+        - isPrivate
+      properties:
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        groupName:
+          type: string
+        isPrivate:
+          type: boolean
+          description: Требуется ли пароль для вступления.
+      additionalProperties: false
+    ConnectRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: CONNECT
+            payload:
+              $ref: '#/components/schemas/ConnectPayload'
+    CreateUserRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: CREATE_USER
+            payload:
+              $ref: '#/components/schemas/CreateUserPayload'
+    PingRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: PING
+            payload:
+              $ref: '#/components/schemas/EmptyPayload'
+    DisconnectRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: DISCONNECT
+            payload:
+              $ref: '#/components/schemas/EmptyPayload'
+    SendMessageRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: SEND_MESSAGE
+            payload:
+              $ref: '#/components/schemas/SendMessagePayload'
+    CreateGroupRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: CREATE_GROUP
+            payload:
+              $ref: '#/components/schemas/CreateGroupPayload'
+    FindGroupsRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: FIND_GROUPS
+            payload:
+              $ref: '#/components/schemas/FindGroupsPayload'
+    JoinGroupRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: JOIN_GROUP
+            payload:
+              $ref: '#/components/schemas/JoinGroupPayload'
+    LeaveGroupRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: LEAVE_GROUP
+            payload:
+              $ref: '#/components/schemas/GroupIdPayload'
+    SendGroupMessageRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: SEND_GROUP_MESSAGE
+            payload:
+              $ref: '#/components/schemas/SendGroupMessagePayload'
+    GetHistoryRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GET_HISTORY
+            payload:
+              $ref: '#/components/schemas/GetHistoryPayload'
+    ConnectAck:
+      description: Успешное подтверждение CONNECT. userId генерируется на каждое активное соединение и удаляется при его
+        закрытии.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: CONNECT_ACK
+            payload:
+              type: object
+              required:
+                - userId
+                - username
+                - connectedAt
+              properties:
+                userId:
+                  $ref: '#/components/schemas/Uuid'
+                username:
+                  type: string
+                connectedAt:
+                  type: string
+                  format: date-time
+                  description: Время успешного подключения в UTC.
+    UserCreated:
+      description: |
+        Коррелированное подтверждение CREATE_USER. Ответ содержит имя учётной записи;
+        клиент автоматически выполняет CONNECT и получает временный userId сессии.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: USER_CREATED
+            payload:
+              type: object
+              required:
+                - username
+              properties:
+                username:
+                  type: string
+                  description: Имя созданной учётной записи. После регистрации клиент отдельно выполняет CONNECT.
+    Pong:
+      description: Ответ на PING. userReuestId — точное написание поля в текущем протоколе.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: PONG
+            payload:
+              type: object
+              required:
+                - serverTime
+                - userReuestId
+              properties:
+                serverTime:
+                  type: string
+                  format: date-time
+                  description: Текущее время сервера в UTC.
+                userReuestId:
+                  type: string
+                  format: uuid
+                  description: UUID исходного запроса PING; имя поля передаётся именно в таком написании.
+    Sender:
+      type: object
+      description: 'Отправитель: временный userId активного соединения и имя пользователя.'
+      additionalProperties: false
+      required:
+        - userId
+        - username
+      properties:
+        userId:
+          $ref: '#/components/schemas/Uuid'
+        username:
+          type: string
+          minLength: 1
+    NewMessage:
+      description: Независимое уведомление о доставленном текстовом сообщении. DIRECT хранится в истории; BROADCAST остаётся только онлайн-доставкой.
+      allOf:
+        - $ref: '#/components/schemas/ResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: NEW_MESSAGE
+            requestId:
+              type: 'null'
+            payload:
+              type: object
+              required:
+                - messageId
+                - sender
+                - deliveryMode
+                - contentType
+                - content
+                - sentAt
+              properties:
+                messageId:
+                  $ref: '#/components/schemas/Uuid'
+                sender:
+                  $ref: '#/components/schemas/Sender'
+                deliveryMode:
+                  type: string
+                  enum:
+                    - DIRECT
+                    - BROADCAST
+                contentType:
+                  type: string
+                  const: TEXT
+                content:
+                  type: string
+                sentAt:
+                  type: string
+                  format: date-time
+                  description: Время создания уведомления в UTC.
+    GroupCreated:
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GROUP_CREATED
+            payload:
+              $ref: '#/components/schemas/GroupSummary'
+    GroupsFound:
+      description: Список групп, соответствующих FIND_GROUPS; пустой результат представлен пустым массивом.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GROUPS_FOUND
+            payload:
+              type: object
+              required:
+                - groups
+              properties:
+                groups:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/GroupSummary'
+    GroupJoined:
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GROUP_JOINED
+            payload:
+              type: object
+              required:
+                - groupId
+              properties:
+                groupId:
+                  $ref: '#/components/schemas/Uuid'
+    GroupLeft:
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GROUP_LEFT
+            payload:
+              type: object
+              required:
+                - groupId
+              properties:
+                groupId:
+                  $ref: '#/components/schemas/Uuid'
+    GroupMessage:
+      description: Независимое уведомление о сообщении для активных участников группы; запись сохраняется в RAM до перезапуска.
+      allOf:
+        - $ref: '#/components/schemas/ResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GROUP_MESSAGE
+            requestId:
+              type: 'null'
+            payload:
+              type: object
+              required:
+                - messageId
+                - sender
+                - groupId
+                - contentType
+                - content
+                - sentAt
+              properties:
+                messageId:
+                  $ref: '#/components/schemas/Uuid'
+                sender:
+                  $ref: '#/components/schemas/Sender'
+                groupId:
+                  $ref: '#/components/schemas/Uuid'
+                contentType:
+                  type: string
+                  const: TEXT
+                content:
+                  type: string
+                sentAt:
+                  type: string
+                  format: date-time
+                  description: Время создания уведомления в UTC.
+    DirectHistoryMessage:
+      type: object
+      description: Payload одного личного сообщения в истории; совпадает с NEW_MESSAGE.payload.
+      additionalProperties: false
+      required:
+        - messageId
+        - sender
+        - deliveryMode
+        - contentType
+        - content
+        - sentAt
+      properties:
+        messageId:
+          $ref: '#/components/schemas/Uuid'
+        sender:
+          $ref: '#/components/schemas/Sender'
+        deliveryMode:
+          type: string
+          const: DIRECT
+        contentType:
+          type: string
+          const: TEXT
+        content:
+          type: string
+        sentAt:
+          type: string
+          format: date-time
+    GroupHistoryMessage:
+      type: object
+      description: Payload одного группового сообщения в истории; совпадает с GROUP_MESSAGE.payload.
+      additionalProperties: false
+      required:
+        - messageId
+        - sender
+        - groupId
+        - contentType
+        - content
+        - sentAt
+      properties:
+        messageId:
+          $ref: '#/components/schemas/Uuid'
+        sender:
+          $ref: '#/components/schemas/Sender'
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        contentType:
+          type: string
+          const: TEXT
+        content:
+          type: string
+        sentAt:
+          type: string
+          format: date-time
+    MessageHistoryPayload:
+      type: object
+      description: Страница личной или групповой истории и признак наличия более ранних сообщений.
+      required:
+        - conversationType
+        - messages
+        - hasMore
+      properties:
+        conversationType:
+          type: string
+          enum:
+            - DIRECT
+            - GROUP
+        peerUsername:
+          type: string
+          description: Присутствует для DIRECT.
+        groupId:
+          $ref: '#/components/schemas/Uuid'
+        messages:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/DirectHistoryMessage'
+              - $ref: '#/components/schemas/GroupHistoryMessage'
+        hasMore:
+          type: boolean
+          description: true, если перед текущей страницей есть более ранние сообщения.
+      oneOf:
+        - required:
+            - peerUsername
+          properties:
+            conversationType:
+              const: DIRECT
+        - required:
+            - groupId
+          properties:
+            conversationType:
+              const: GROUP
+    MessageHistory:
+      description: Коррелированный ответ на GET_HISTORY.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: MESSAGE_HISTORY
+            payload:
+              $ref: '#/components/schemas/MessageHistoryPayload'
+    Error:
+      description: Машиночитаемая ошибка протокола. Поле message содержит человекочитаемое описание на английском языке.
+      allOf:
+        - $ref: '#/components/schemas/ResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: ERROR
+            payload:
+              type: object
+              required:
+                - code
+                - message
+              properties:
+                code:
+                  type: string
+                  description: |
+                    Код ошибки. INVALID_JSON — неверный JSON; INVALID_PAYLOAD — неверная оболочка или payload;
+                    INVALID_REQUEST_ID — отсутствующий, пустой или некорректный UUID; UNSUPPORTED_VERSION — версия не 1;
+                    INVALID_DELIVERY_MODE — режим доставки не DIRECT/BROADCAST; UNSUPPORTED_CONTENT_TYPE — тип не TEXT;
+                    UNKNOWN_COMMAND — неизвестная команда; MESSAGE_TOO_LARGE — JSON-сообщение больше 64 КиБ;
+                    UNSUPPORTED_MESSAGE_TYPE — получен бинарный кадр; INVALID_USERNAME/PASSWORD_REQUIRED/INVALID_CREDENTIALS — ошибка учётных данных CONNECT или CREATE_USER;
+                    ALREADY_CONNECTED/USERNAME_TAKEN — текущее соединение уже зарегистрировано или имя уже занято;
+                    NOT_CONNECTED — команда требует предварительного CONNECT; CONTENT_REQUIRED — отсутствует content группового сообщения;
+                    USER_NOT_FOUND — нет активного адресата или учётной записи peerUsername; GROUP_ID_REQUIRED — пустой идентификатор группы;
+                    GROUP_NOT_FOUND — группа отсутствует или была удалена; NOT_GROUP_MEMBER — пользователь не состоит в группе и не может читать её историю.
+                    GROUP_PASSWORD_REQUIRED — отсутствует или пуст пароль приватной группы;
+                    INVALID_GROUP_PASSWORD — передан неверный пароль приватной группы.
+                  enum:
+                    - INVALID_JSON
+                    - INVALID_PAYLOAD
+                    - INVALID_REQUEST_ID
+                    - UNSUPPORTED_VERSION
+                    - INVALID_DELIVERY_MODE
+                    - UNSUPPORTED_CONTENT_TYPE
+                    - UNKNOWN_COMMAND
+                    - MESSAGE_TOO_LARGE
+                    - UNSUPPORTED_MESSAGE_TYPE
+                    - INVALID_USERNAME
+                    - PASSWORD_REQUIRED
+                    - INVALID_CREDENTIALS
+                    - ALREADY_CONNECTED
+                    - USERNAME_TAKEN
+                    - NOT_CONNECTED
+                    - CONTENT_REQUIRED
+                    - USER_NOT_FOUND
+                    - GROUP_ID_REQUIRED
+                    - GROUP_NAME_REQUIRED
+                    - GROUP_ALREADY_EXISTS
+                    - GROUP_NOT_FOUND
+                    - NOT_GROUP_MEMBER
+                    - GROUP_PASSWORD_REQUIRED
+                    - INVALID_GROUP_PASSWORD
+                  x-reserved-codes:
+                    - GROUP_NAME_REQUIRED
+                    - GROUP_ALREADY_EXISTS
+                  x-reserved-codes-description: GROUP_NAME_REQUIRED и GROUP_ALREADY_EXISTS сохранены как совместимые коды; текущий CREATE_GROUP возвращает INVALID_PAYLOAD для пустого имени.
+                message:
+                  type: string
+                  description: Человекочитаемая причина ошибки; клиенты должны принимать решение по code, а не разбирать
+                    message.

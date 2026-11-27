@@ -7,20 +7,23 @@ namespace MessagingServer.Services.CommandHandlers;
 /// Ends a WebSocket session when its client requests disconnection.
 /// </summary>
 public sealed class DisconnectCommandHandler(ConnectionManager connections, UserActionLogger actionLogger)
-    : IMessageCommandHandler
+    : TypedMessageCommandHandler<EmptyProtocolPayload>(connections)
 {
-    public string CommandType => "DISCONNECT";
+    public override string CommandType => "DISCONNECT";
 
     /// <summary>
     /// Logs the request, unregisters the client, and initiates the WebSocket close handshake.
     /// </summary>
-    public async Task HandleAsync(WebSocket socket, ProtocolRequest request, CancellationToken cancellationToken)
+    protected override async Task HandleTypedAsync(
+        WebSocket socket,
+        ProtocolRequest<EmptyProtocolPayload> request,
+        CancellationToken cancellationToken)
     {
-        var connected = connections.TryGetUsername(socket, out var username);
+        var connected = Connections.TryGetUsername(socket, out var username);
         await actionLogger.LogCommandAsync(connected ? username : "unauthenticated", CommandType, request, cancellationToken);
         if (!connected)
         {
-            await connections.SendJsonAsync(
+            await Connections.SendJsonAsync(
                 socket,
                 new ProtocolEnvelope("ERROR", request.RequestId,
                     new ErrorResponse(ProtocolErrorCodes.NotConnected, "Connect before disconnecting.")),
@@ -28,6 +31,6 @@ public sealed class DisconnectCommandHandler(ConnectionManager connections, User
             return;
         }
 
-        await connections.CloseAsync(socket, WebSocketCloseStatus.NormalClosure, "Client disconnected.", cancellationToken);
+        await Connections.CloseAsync(socket, WebSocketCloseStatus.NormalClosure, "Client disconnected.", cancellationToken);
     }
 }

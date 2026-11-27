@@ -223,19 +223,24 @@ async function verifyTextDelivery(vlad, alisa, bob) {
 
 /** Checks that the existing group commands work with the common envelope. */
 async function verifyGroupDelivery(vlad, alisa) {
-  let requestId = vlad.send('CREATE_GROUP', { groupName: 'friends' })
-  assert.equal(assertEnvelope(await vlad.receive(), 'GROUP_CREATED', requestId).groupName, 'friends')
-  requestId = alisa.send('JOIN_GROUP', { groupName: 'friends' })
-  assert.equal(assertEnvelope(await alisa.receive(), 'GROUP_JOINED', requestId).groupName, 'friends')
-  requestId = vlad.send('SEND_GROUP_MESSAGE', { groupName: 'friends', content: 'group' })
+  let requestId = vlad.send('CREATE_GROUP', { groupName: 'Protocol test group' })
+  const created = assertEnvelope(await vlad.receive(), 'GROUP_CREATED', requestId)
+  assert.match(created.groupId, /^[0-9a-f-]{36}$/i)
+  assert.equal(created.groupName, 'Protocol test group')
+  const groupId = created.groupId
+  requestId = alisa.send('JOIN_GROUP', { groupId })
+  const joined = assertEnvelope(await alisa.receive(), 'GROUP_JOINED', requestId)
+  assert.equal(joined.groupId, groupId)
+  requestId = vlad.send('SEND_GROUP_MESSAGE', { groupId, content: 'group' })
   for (const peer of [vlad, alisa]) {
     assert.deepEqual(assertEnvelope(await peer.receive(), 'GROUP_MESSAGE', null), {
-      sender: 'vlad', groupName: 'friends', content: 'group',
+      sender: 'vlad', groupId, content: 'group',
     })
   }
-  requestId = alisa.send('LEAVE_GROUP', { groupName: 'friends' })
-  assert.equal(assertEnvelope(await alisa.receive(), 'GROUP_LEFT', requestId).groupName, 'friends')
-  requestId = alisa.send('SEND_GROUP_MESSAGE', { groupName: 'friends', content: 'forbidden' })
+  requestId = alisa.send('LEAVE_GROUP', { groupId })
+  const left = assertEnvelope(await alisa.receive(), 'GROUP_LEFT', requestId)
+  assert.equal(left.groupId, groupId)
+  requestId = alisa.send('SEND_GROUP_MESSAGE', { groupId, content: 'forbidden' })
   assert.equal(assertEnvelope(await alisa.receive(), 'ERROR', requestId).code, 'NOT_GROUP_MEMBER')
 }
 

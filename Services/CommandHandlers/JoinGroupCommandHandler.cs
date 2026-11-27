@@ -10,20 +10,20 @@ namespace MessagingServer.Services.CommandHandlers;
 public sealed class JoinGroupCommandHandler(
     ConnectionManager connections,
     GroupManager groups,
-    UserActionLogger actionLogger) : IMessageCommandHandler
+    UserActionLogger actionLogger) : TypedMessageCommandHandler<JoinGroupPayload>(connections)
 {
     /// <inheritdoc />
-    public string CommandType => "JOIN_GROUP";
+    public override string CommandType => "JOIN_GROUP";
 
     /// <summary>
     /// Validates the requester and joins the requested group.
     /// </summary>
-    public async Task HandleAsync(
+    protected override async Task HandleTypedAsync(
         WebSocket socket,
-        ProtocolRequest request,
+        ProtocolRequest<JoinGroupPayload> request,
         CancellationToken cancellationToken)
     {
-        var isConnected = connections.TryGetUsername(socket, out var username);
+        var isConnected = Connections.TryGetUsername(socket, out var username);
         await actionLogger.LogCommandAsync(
             isConnected ? username : "unauthenticated",
             CommandType,
@@ -36,22 +36,29 @@ public sealed class JoinGroupCommandHandler(
             return;
         }
 
-        var groupName = request.Payload.GroupName?.Trim();
-        if (string.IsNullOrWhiteSpace(groupName))
+        var payload = request.Payload;
+        var groupId = payload.GroupId;
+        if (groupId == Guid.Empty)
         {
-            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupNameRequired, "Group name is required.", cancellationToken);
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.GroupIdRequired, "Group ID is required.", cancellationToken);
             return;
         }
 
-        if (!groups.TryJoinGroup(groupName, username, out var errorCode, out var error))
+        if (!groups.TryJoinGroup(
+            groupId,
+            username,
+            payload.Password,
+            payload.IsPasswordSpecified,
+            out var errorCode,
+            out var error))
         {
             await SendErrorAsync(socket, request.RequestId, errorCode, error, cancellationToken);
             return;
         }
 
-        await connections.SendJsonAsync(
+        await Connections.SendJsonAsync(
             socket,
-            new ProtocolEnvelope("GROUP_JOINED", request.RequestId, new GroupMembershipResponse(groupName)),
+            new ProtocolEnvelope("GROUP_JOINED", request.RequestId, new GroupMembershipResponse(groupId)),
             cancellationToken);
     }
 
@@ -64,5 +71,5 @@ public sealed class JoinGroupCommandHandler(
         string code,
         string message,
         CancellationToken cancellationToken) =>
-        connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
+        Connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
 }

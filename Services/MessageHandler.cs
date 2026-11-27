@@ -77,10 +77,10 @@ public sealed class MessageHandler
             return;
         }
 
-        ProtocolRequest? request;
+        ProtocolRequest<JsonElement>? request;
         try
         {
-            request = root.Deserialize<ProtocolRequest>(JsonOptions);
+            request = root.Deserialize<ProtocolRequest<JsonElement>>(JsonOptions);
         }
         catch (JsonException)
         {
@@ -88,7 +88,7 @@ public sealed class MessageHandler
             return;
         }
 
-        if (request is null || request.Payload is null || string.IsNullOrWhiteSpace(request.Type))
+        if (request is null || request.Payload.ValueKind != JsonValueKind.Object || string.IsNullOrWhiteSpace(request.Type))
         {
             await LogAndSendErrorAsync(socket, ProtocolErrorCodes.InvalidPayload, "A type and object payload are required.", requestId, cancellationToken);
             return;

@@ -19,9 +19,12 @@ public static class ProtocolErrorCodes
     public const string InvalidCredentials = "INVALID_CREDENTIALS";
     public const string AlreadyConnected = "ALREADY_CONNECTED";
     public const string UsernameTaken = "USERNAME_TAKEN";
+    public const string GroupPasswordRequired = "GROUP_PASSWORD_REQUIRED";
+    public const string InvalidGroupPassword = "INVALID_GROUP_PASSWORD";
     public const string NotConnected = "NOT_CONNECTED";
     public const string ContentRequired = "CONTENT_REQUIRED";
     public const string UserNotFound = "USER_NOT_FOUND";
+    public const string GroupIdRequired = "GROUP_ID_REQUIRED";
     public const string GroupNameRequired = "GROUP_NAME_REQUIRED";
     public const string GroupAlreadyExists = "GROUP_ALREADY_EXISTS";
     public const string GroupNotFound = "GROUP_NOT_FOUND";
