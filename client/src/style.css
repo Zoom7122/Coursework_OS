@@ -78,6 +78,7 @@ button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 .status-error .status-dot, .status-auth-error .status-dot { background: var(--danger); box-shadow: 0 0 12px rgba(255, 119, 127, 0.4); }
 
 .workspace { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 20px; padding-top: 26px; }
+.workspace-sidebar { display: flex; min-width: 0; flex-direction: column; gap: 18px; }
 
 .card-eyebrow { color: #777f8d; font-size: 9px; font-weight: 800; letter-spacing: 1.35px; }
 

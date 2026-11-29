@@ -2,11 +2,14 @@
 import { nextTick, ref } from 'vue'
 import { isValidUuid } from '../utils/uuid.js'
 
+const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024
+
 const props = defineProps({
   isConnected: { type: Boolean, required: true },
   username: { type: String, required: true },
   activeGroup: { type: String, required: true },
   activeGroupName: { type: String, required: true },
+  fileAccessToken: { type: String, required: true },
   sendCommand: { type: Function, required: true },
   getGroupName: { type: Function, required: true },
 })
@@ -15,6 +18,10 @@ const messages = ref([])
 const recipient = ref('')
 const draft = ref('')
 const messageList = ref(null)
+const fileInput = ref(null)
+const selectedFile = ref(null)
+const isUploadingFile = ref(false)
+const downloadingFileIds = ref(new Set())
 let nextMessageId = 0
 
 /** Adds a local status or error event to the conversation. */
@@ -23,12 +30,13 @@ function addSystemMessage(content, kind = 'system') {
   scrollToLatest()
 }
 
-/** Adds an incoming or outgoing text message and ignores duplicate server IDs. */
+/** Adds a chat message or attachment and ignores duplicate server IDs. */
 function addChatMessage(message) {
-  if (message.messageId && messages.value.some(existing => existing.messageId === message.messageId)) return
+  const messageId = message.messageId || message.fileId || null
+  if (messageId && messages.value.some(existing => existing.messageId === messageId)) return
   messages.value.push({
-    id: message.id ?? message.messageId ?? nextMessageId++,
-    messageId: message.messageId || null,
+    id: message.id ?? messageId ?? nextMessageId++,
+    messageId,
     kind: message.kind,
     sender: message.sender || 'Неизвестный пользователь',
     recipient: message.recipient,
@@ -36,19 +44,52 @@ function addChatMessage(message) {
     groupName: message.groupName,
     isBroadcast: message.isBroadcast,
     content: message.content || '',
+    fileId: message.fileId || null,
+    fileName: message.fileName || '',
+    sizeBytes: Number(message.sizeBytes) || 0,
+    contentType: message.contentType || '',
     time: new Date(message.sentAt || message.time || Date.now()),
     isHistory: Boolean(message.isHistory),
   })
   scrollToLatest()
 }
 
-/** Sends a direct text message to the recipient ID entered in the composer. */
-function sendMessage() {
+/** Sends either a direct text message or a file message with an optional caption. */
+async function sendMessage() {
   const cleanRecipient = recipient.value.trim()
   const content = draft.value.trim()
+  const file = selectedFile.value
+  if (isUploadingFile.value) return
   if (!props.isConnected) return addSystemMessage('Сначала подключитесь к серверу.', 'error')
-  if (!cleanRecipient || !content) return
+  if (!cleanRecipient || (!content && !file)) return
   if (!isValidUuid(cleanRecipient)) return addSystemMessage('Укажите корректный ID получателя.', 'error')
+
+  if (file) {
+    isUploadingFile.value = true
+    try {
+      const uploaded = await uploadFile(file, cleanRecipient, content)
+      addChatMessage({
+        kind: 'outgoing',
+        messageId: uploaded.fileId,
+        fileId: uploaded.fileId,
+        fileName: uploaded.fileName || file.name,
+        sizeBytes: uploaded.sizeBytes ?? file.size,
+        contentType: uploaded.contentType || file.type || 'application/octet-stream',
+        sender: props.username.trim(),
+        recipient: cleanRecipient,
+        content: uploaded.caption || '',
+        sentAt: uploaded.sentAt,
+      })
+      clearSelectedFile()
+      draft.value = ''
+    } catch (error) {
+      addSystemMessage(error.message || 'Файл не удалось отправить.', 'error')
+    } finally {
+      isUploadingFile.value = false
+    }
+    return
+  }
+
   try {
     props.sendCommand('SEND_MESSAGE', {
       recipientId: cleanRecipient,
@@ -61,6 +102,97 @@ function sendMessage() {
   } catch {
     addSystemMessage('Сообщение не удалось отправить.', 'error')
   }
+}
+
+/** Uploads one attachment and its optional caption through the HTTP file API. */
+async function uploadFile(file, recipientId, caption) {
+  if (!props.fileAccessToken) throw new Error('Токен файловой сессии отсутствует.')
+
+  const form = new FormData()
+  form.append('recipientId', recipientId)
+  form.append('caption', caption)
+  form.append('file', file, file.name)
+
+  const response = await fetch('/api/files', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${props.fileAccessToken}` },
+    body: form,
+  })
+  if (!response.ok) throw new Error(await readApiError(response, 'Файл не удалось отправить.'))
+  return response.json()
+}
+
+/** Extracts the server's JSON message or returns a local fallback. */
+async function readApiError(response, fallback) {
+  try {
+    const payload = await response.json()
+    return typeof payload.message === 'string' ? payload.message : fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** Validates and stores the file selected through the hidden native picker. */
+function handleFileSelection(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  if (!file.size) {
+    addSystemMessage('Нельзя отправить пустой файл.', 'error')
+    clearSelectedFile()
+    return
+  }
+  if (file.size > MAX_FILE_SIZE_BYTES) {
+    addSystemMessage('Максимальный размер файла — 25 МиБ.', 'error')
+    clearSelectedFile()
+    return
+  }
+  selectedFile.value = file
+}
+
+/** Opens the browser's file picker. */
+function openFilePicker() {
+  fileInput.value?.click()
+}
+
+/** Clears the current attachment and resets the native input for reselection. */
+function clearSelectedFile() {
+  selectedFile.value = null
+  if (fileInput.value) fileInput.value.value = ''
+}
+
+/** Downloads an attachment with the current session token and saves it locally. */
+async function downloadFile(message) {
+  if (!props.fileAccessToken || !message.fileId) {
+    return addSystemMessage('Для скачивания файла требуется активное подключение.', 'error')
+  }
+
+  downloadingFileIds.value.add(message.fileId)
+  try {
+    const response = await fetch(`/api/files/${encodeURIComponent(message.fileId)}`, {
+      headers: { Authorization: `Bearer ${props.fileAccessToken}` },
+    })
+    if (!response.ok) throw new Error(await readApiError(response, 'Файл не удалось скачать.'))
+
+    const objectUrl = URL.createObjectURL(await response.blob())
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = message.fileName || 'attachment'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  } catch (error) {
+    addSystemMessage(error.message || 'Файл не удалось скачать.', 'error')
+  } finally {
+    downloadingFileIds.value.delete(message.fileId)
+  }
+}
+
+/** Formats attachment sizes for compact chat display. */
+function formatFileSize(sizeBytes) {
+  if (!sizeBytes) return 'Размер неизвестен'
+  if (sizeBytes < 1024 * 1024) return `${Math.ceil(sizeBytes / 1024)} КиБ`
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} МиБ`
 }
 
 /** Sends the draft message to all users connected to the server. */
@@ -152,9 +284,6 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
   <section class="chat-card" aria-label="Переписка">
     <div v-if="messages.length === 0" class="empty-state">
       <div class="empty-illustration" aria-hidden="true">
-        <span class="bubble bubble-one" />
-        <span class="bubble bubble-two" />
-        <span class="bubble bubble-three">···</span>
       </div>
     </div>
 
@@ -173,7 +302,22 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
               <span>{{ message.groupId ? (message.kind === 'outgoing' ? `Вы · ${message.groupName}` : `${message.sender} · ${message.groupName}`) : (message.kind === 'outgoing' ? (message.isBroadcast ? 'Вы · всем' : `Вы → ${message.recipient}`) : (message.isBroadcast ? `${message.sender} · всем` : message.sender)) }}</span>
               <time>{{ formatTime(message.time) }}</time>
             </div>
-            <p class="message-bubble">{{ message.content }}</p>
+            <p v-if="message.content" class="message-bubble">{{ message.content }}</p>
+            <div v-if="message.fileId" class="attachment-bubble">
+              <div class="attachment-details">
+                <span class="attachment-icon" aria-hidden="true">📎</span>
+                <span class="attachment-name">{{ message.fileName }}</span>
+                <span class="attachment-size">{{ formatFileSize(message.sizeBytes) }}</span>
+              </div>
+              <button
+                class="attachment-download-button"
+                type="button"
+                :disabled="downloadingFileIds.has(message.fileId) || !props.fileAccessToken"
+                @click="downloadFile(message)"
+              >
+                {{ downloadingFileIds.has(message.fileId) ? 'Скачиваем…' : 'Скачать' }}
+              </button>
+            </div>
           </div>
         </article>
       </template>
@@ -191,20 +335,44 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
         />
       </label>
 
+      <input
+        ref="fileInput"
+        class="file-input-hidden"
+        type="file"
+        :disabled="!props.isConnected || isUploadingFile"
+        @change="handleFileSelection"
+      />
+
+      <div v-if="selectedFile" class="selected-file" aria-live="polite">
+        <span class="selected-file-name">{{ selectedFile.name }} · {{ formatFileSize(selectedFile.size) }}</span>
+        <button type="button" :disabled="isUploadingFile" aria-label="Убрать вложение" @click="clearSelectedFile">×</button>
+      </div>
+
       <div class="composer-row">
+        <button
+          class="attachment-button"
+          type="button"
+          :disabled="!props.isConnected || isUploadingFile"
+          aria-label="Прикрепить файл к личному сообщению"
+          title="Прикрепить файл к личному сообщению (максимум 25 МиБ)"
+          @click="openFilePicker"
+        >
+          <span aria-hidden="true">📎</span>
+          <span>Файл</span>
+        </button>
         <textarea
           v-model="draft"
           aria-label="Текст сообщения"
           rows="1"
-          :disabled="!props.isConnected"
+          :disabled="!props.isConnected || isUploadingFile"
           @keydown.enter.exact.prevent="sendMessage"
         />
         <button
           class="group-send-button"
           type="button"
-          :disabled="!props.isConnected || !props.activeGroup || !draft.trim()"
+          :disabled="!props.isConnected || !props.activeGroup || !draft.trim() || selectedFile || isUploadingFile"
           :aria-label="props.activeGroup ? `Отправить сообщение в группу ${props.activeGroupName}` : 'Выберите группу для отправки сообщения'"
-          title="Отправить сообщение в выбранную группу"
+          :title="selectedFile ? 'Файлы можно отправлять только в личном чате' : 'Отправить сообщение в выбранную группу'"
           @click="sendGroupMessage"
         >
           <span class="group-send-label">В группу</span>
@@ -213,16 +381,16 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
         <button
           class="broadcast-button"
           type="button"
-          :disabled="!props.isConnected || !draft.trim()"
+          :disabled="!props.isConnected || !draft.trim() || selectedFile || isUploadingFile"
           aria-label="Отправить сообщение всем пользователям"
-          title="Отправить сообщение всем подключённым пользователям"
+          :title="selectedFile ? 'Файлы можно отправлять только в личном чате' : 'Отправить сообщение всем подключённым пользователям'"
           @click="sendToAll"
         >
           <span class="broadcast-label">Отправить всем</span>
           <span class="broadcast-short">Всем</span>
         </button>
-        <button class="send-button" type="submit" :disabled="!props.isConnected || !recipient.trim() || !draft.trim()" aria-label="Отправить сообщение">
-          <span>Отправить</span>
+        <button class="send-button" type="submit" :disabled="!props.isConnected || !recipient.trim() || (!draft.trim() && !selectedFile) || isUploadingFile" aria-label="Отправить сообщение">
+          <span>{{ isUploadingFile ? 'Загружаем…' : selectedFile ? 'Отправить файл' : 'Отправить' }}</span>
           <span class="send-arrow" aria-hidden="true">↗</span>
         </button>
       </div>
@@ -312,6 +480,24 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
 
 .message-outgoing .message-bubble { border-radius: 14px 14px 4px 14px; background: #302c4a; color: #e1deff; }
 
+.attachment-bubble { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; margin-top: 8px; padding: 10px 12px; border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 12px; background: #171b23; }
+
+.message-outgoing .attachment-bubble { background: #292640; }
+
+.attachment-details { display: grid; min-width: 0; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 3px 7px; }
+
+.attachment-icon { grid-row: span 2; font-size: 15px; }
+
+.attachment-name, .selected-file-name { overflow-wrap: anywhere; color: #e1e3eb; font-size: 10px; font-weight: 650; }
+
+.attachment-size { color: #838c9a; font-size: 9px; }
+
+.attachment-download-button { min-height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: #383351; color: #dedaff; font-size: 9px; font-weight: 700; }
+
+.attachment-download-button:hover:not(:disabled) { background: #494263; }
+
+.attachment-download-button:disabled { cursor: wait; opacity: 0.65; }
+
 .system-message { display: flex; align-items: center; gap: 7px; align-self: center; max-width: 92%; padding: 7px 11px; border-radius: 20px; background: #181b21; color: #858e9b; font-size: 9px; line-height: 1.45; text-align: center; }
 
 .system-message time { flex: 0 0 auto; }
@@ -329,6 +515,18 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
 .recipient-field input:disabled { color: #69727e; background: #171a20; }
 
 .composer-row { display: flex; align-items: flex-end; gap: 9px; }
+
+.file-input-hidden { display: none; }
+
+.selected-file { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 10px; padding: 8px 11px; border: 1px solid rgba(139, 124, 255, 0.18); border-radius: 9px; background: rgba(139, 124, 255, 0.07); }
+
+.selected-file button { flex: 0 0 auto; width: 24px; height: 24px; border: 0; border-radius: 7px; background: #2a2737; color: #c9c2ff; font-size: 16px; line-height: 1; }
+
+.attachment-button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 6px; height: 41px; padding: 0 12px; border: 0; border-radius: 10px; background: #20232d; color: #b8b2e3; font-size: 10px; font-weight: 700; }
+
+.attachment-button:hover:not(:disabled) { background: #2a293c; color: #efedff; }
+
+.attachment-button:disabled { background: #1a1d23; color: #646d79; }
 
 .composer textarea { width: 100%; min-height: 41px; max-height: 110px; resize: vertical; padding: 11px 13px; border: 1px solid transparent; border-radius: 12px; outline: none; background: #0f1217; color: #e4e6ec; font-size: 11px; line-height: 1.5; box-shadow: inset 0 1px 5px rgba(0, 0, 0, 0.22); transition: background 0.18s, box-shadow 0.18s; }
 

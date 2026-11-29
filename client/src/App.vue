@@ -9,6 +9,7 @@ const websocketUrl = (import.meta.env.VITE_WS_URL || '').trim()
 const authMode = ref('login')
 const username = ref('')
 const userId = ref('')
+const fileAccessToken = ref('')
 const password = ref('')
 const groups = ref([])
 const activeGroup = ref('')
@@ -137,6 +138,28 @@ function handleChatResponse(type, payload) {
   })
 }
 
+/** Shows the file notification delivered over the authenticated WebSocket. */
+function handleFileAvailable(payload) {
+  const fileId = typeof payload.fileId === 'string' ? payload.fileId : ''
+  if (!fileId) {
+    addSystemMessage('Получено уведомление о файле без корректного ID.', 'error')
+    return
+  }
+
+  const sender = payload.sender?.username || 'Неизвестный пользователь'
+  addChatMessage({
+    kind: sender === username.value.trim() ? 'outgoing' : 'incoming',
+    messageId: payload.messageId || fileId,
+    fileId,
+    fileName: payload.fileName || 'вложение',
+    sizeBytes: Number(payload.sizeBytes) || 0,
+    contentType: payload.contentType || 'application/octet-stream',
+    sender,
+    content: typeof payload.caption === 'string' ? payload.caption : '',
+    sentAt: payload.sentAt,
+  })
+}
+
 /** Returns the known display name for a group identifier. */
 function getGroupName(groupId) {
   return groups.value.find(group => group.groupId === groupId)?.groupName || 'группе'
@@ -197,6 +220,8 @@ function handleServerMessage(connection, event) {
     handlePong(requestId, payload)
   } else if (type === 'NEW_MESSAGE' || type === 'GROUP_MESSAGE') {
     handleChatResponse(type, payload)
+  } else if (type === 'FILE_AVAILABLE') {
+    handleFileAvailable(payload)
   } else if (type === 'USER_CREATED' && requestId === createUserRequestId && status.value === 'authenticating') {
     createUserRequestId = null
     sendConnectRequest(connection, username.value.trim(), password.value)
@@ -213,13 +238,14 @@ function handleServerMessage(connection, event) {
 
 /** Validates the assigned user identifier and completes the authenticated state. */
 function handleConnectAcknowledgement(connection, payload) {
-  if (!isValidUuid(payload.userId)) {
-    addSystemMessage('Сервер не прислал корректный ID пользователя.', 'error')
+  if (!isValidUuid(payload.userId) || typeof payload.fileAccessToken !== 'string' || payload.fileAccessToken.length !== 64) {
+    addSystemMessage('Сервер не прислал корректные данные активной сессии.', 'error')
     status.value = 'error'
     connection.close(1000, 'Invalid registration response')
     return
   }
   userId.value = payload.userId
+  fileAccessToken.value = payload.fileAccessToken
   isRegistered.value = true
   status.value = 'connected'
   password.value = ''
@@ -286,6 +312,7 @@ function handleConnectionClose(connection) {
   socket.value = null
   isRegistered.value = false
   userId.value = ''
+  fileAccessToken.value = ''
   if (status.value !== 'error') status.value = 'disconnected'
   if (!wasRegistered) return
 
@@ -361,6 +388,7 @@ function disconnect() {
   stopHeartbeat()
   isRegistered.value = false
   userId.value = ''
+  fileAccessToken.value = ''
   status.value = 'disconnecting'
   resetSession()
   addSystemMessage('Вы отключились от чата.')
@@ -445,50 +473,41 @@ onUnmounted(() => {
 
 <template>
   <div class="page-shell">
-    <header class="topbar">
-      <a class="brand" href="#top" aria-label="К началу страницы">
-        <span class="brand-mark" aria-hidden="true">M</span>
-        <span class="brand-name">Messenger</span>
-      </a>
-      <span class="topbar-caption">ЧАТ ПО WEBSOCKET</span>
-      <GroupsPanel
-        ref="groupPanel"
-        v-model:groups="groups"
-        v-model:active-group="activeGroup"
-        :is-connected="isConnected"
-        :history-loading="historyLoading"
-        :history-has-more="historyHasMore"
-        :send-command="sendProtocolCommand"
-        @load-direct-history="loadDirectHistory"
-        @load-group-history="loadGroupHistory"
-        @load-older-history="loadOlderHistory"
-        @system-message="addSystemMessage"
-      />
-      <div class="connection-status" :class="`status-${status}`" role="status" aria-live="polite">
-        <span class="status-dot" aria-hidden="true" />
-        <span>{{ statusLabel }}</span>
-      </div>
-    </header>
-
     <main id="top" class="workspace">
-      <AuthPanel
-        v-model:username="username"
-        v-model:password="password"
-        :auth-mode="authMode"
-        :status="status"
-        :is-connected="isConnected"
-        :is-connecting="isConnecting"
-        :user-id="userId"
-        @submit="connect"
-        @disconnect="disconnect"
-        @change-auth-mode="setAuthMode"
-      />
+      <div class="workspace-sidebar">
+        <AuthPanel
+          v-model:username="username"
+          v-model:password="password"
+          :auth-mode="authMode"
+          :status="status"
+          :is-connected="isConnected"
+          :is-connecting="isConnecting"
+          :user-id="userId"
+          @submit="connect"
+          @disconnect="disconnect"
+          @change-auth-mode="setAuthMode"
+        />
+        <GroupsPanel
+          ref="groupPanel"
+          v-model:groups="groups"
+          v-model:active-group="activeGroup"
+          :is-connected="isConnected"
+          :history-loading="historyLoading"
+          :history-has-more="historyHasMore"
+          :send-command="sendProtocolCommand"
+          @load-direct-history="loadDirectHistory"
+          @load-group-history="loadGroupHistory"
+          @load-older-history="loadOlderHistory"
+          @system-message="addSystemMessage"
+        />
+      </div>
       <ChatPanel
         ref="chatPanel"
         :is-connected="isConnected"
         :username="username"
         :active-group="activeGroup"
         :active-group-name="activeGroupName"
+        :file-access-token="fileAccessToken"
         :send-command="sendProtocolCommand"
         :get-group-name="getGroupName"
       />

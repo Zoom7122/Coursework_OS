@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using MessagingServer.Models.Protocols;
 
@@ -14,6 +15,7 @@ public sealed class ConnectionManager
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<string, ConnectedUser> _connections = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, ConnectedUser> _usersById = new();
+    private readonly ConcurrentDictionary<string, ConnectedUser> _usersByFileAccessToken = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<WebSocket, ConnectedUser> _usersBySocket = new();
     private readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> _sendLocks = new();
     private readonly object _registrationLock = new();
@@ -46,7 +48,15 @@ public sealed class ConnectionManager
                 return false;
             }
 
-            user = new ConnectedUser(Guid.NewGuid(), username, DateTime.UtcNow, socket);
+            ConnectedUser registeredUser;
+            do
+            {
+                registeredUser = new ConnectedUser(
+                    Guid.NewGuid(), username, DateTime.UtcNow, socket, CreateFileAccessToken());
+            }
+            while (!_usersByFileAccessToken.TryAdd(registeredUser.FileAccessToken, registeredUser));
+
+            user = registeredUser;
             _connections[username] = user;
             _usersById[user.UserId] = user;
             _usersBySocket[socket] = user;
@@ -79,6 +89,12 @@ public sealed class ConnectionManager
         _usersById.TryGetValue(userId, out user!);
 
     /// <summary>
+    /// Finds an active WebSocket session by its private HTTP file access token.
+    /// </summary>
+    public bool TryGetUserByFileAccessToken(string token, out ConnectedUser user) =>
+        _usersByFileAccessToken.TryGetValue(token, out user!);
+
+    /// <summary>
     /// Finds the active WebSocket connection for a username.
     /// </summary>
     public bool TryGetConnection(string username, out WebSocket socket)
@@ -102,9 +118,16 @@ public sealed class ConnectionManager
 
             _connections.TryRemove(user.Username, out _);
             _usersById.TryRemove(user.UserId, out _);
+            _usersByFileAccessToken.TryRemove(user.FileAccessToken, out _);
             return true;
         }
     }
+
+    /// <summary>
+    /// Creates an unguessable token for the current WebSocket session's HTTP file requests.
+    /// </summary>
+    private static string CreateFileAccessToken() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
     /// <summary>
     /// Serializes and sends one JSON response without overlapping sends on a socket.

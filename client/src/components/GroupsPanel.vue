@@ -228,7 +228,7 @@ defineExpose({ handleProtocolMessage, handleProtocolError, resetSession })
 </script>
 
 <template>
-  <details class="group-window">
+  <details class="group-window" >
     <summary aria-label="Открыть или закрыть окно управления группами">
       <span class="group-window-icon" aria-hidden="true">▦</span>
       <span class="group-window-label">Группы</span>
@@ -375,7 +375,7 @@ defineExpose({ handleProtocolMessage, handleProtocolError, resetSession })
 
 .group-tools input:focus, .group-tools select:focus, .private-join-form input:focus { background: #141821; box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.14); }
 
-.group-window { position: static; flex: 0 0 auto; }
+.group-window {margin-top: 5%; margin-left: 30%; position: sticky; flex: 0 0 auto; }
 
 .group-window > summary { display: inline-flex; min-height: 39px; align-items: center; justify-content: center; gap: 8px; padding: 0 13px; border: 0; border-radius: 11px; background: #191b25; color: #c6c1f7; cursor: pointer; font-size: 11px; font-weight: 700; list-style: none; transition: background 0.18s, color 0.18s, transform 0.18s; }
 

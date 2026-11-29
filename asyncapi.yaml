@@ -314,7 +314,7 @@ channels:
       connectAck:
         name: CONNECT_ACK
         title: Подтверждение подключения
-        description: Коррелированный успешный ответ CONNECT; userId действует только до завершения этого подключения.
+        description: Коррелированный успешный ответ CONNECT; userId и fileAccessToken действуют до завершения этой WebSocket-сессии.
         payload:
           $ref: '#/components/schemas/ConnectAck'
         examples:
@@ -327,6 +327,7 @@ channels:
                 userId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
                 username: vlad
                 connectedAt: '2026-11-24T18:00:00Z'
+                fileAccessToken: 21B97206E34D548BAD1268DA33B99AC1D5E146BB94EF00D6017842FB7C489C90
       userCreated:
         name: USER_CREATED
         title: Подтверждение создания учётной записи
@@ -381,6 +382,33 @@ channels:
                 contentType: TEXT
                 content: Привет!
                 sentAt: '2026-11-24T18:00:00Z'
+      fileAvailable:
+        name: FILE_AVAILABLE
+        title: Доступен файл для скачивания
+        description: |
+          Независимое уведомление с requestId null. Файл уже сохранён во временном
+          хранилище сервера; downloadUrl требует Authorization Bearer с fileAccessToken
+          из CONNECT_ACK. Файл доступен только отправителю и получателю до перезапуска.
+        payload:
+          $ref: '#/components/schemas/FileAvailable'
+        examples:
+          - name: fileAvailable
+            payload:
+              version: 1
+              type: FILE_AVAILABLE
+              requestId:
+              payload:
+                messageId: b57d6d11-e137-48e9-91f2-442dbacb1083
+                fileId: b57d6d11-e137-48e9-91f2-442dbacb1083
+                sender:
+                  userId: 4970d614-53fe-4da4-a8d9-87632410fcc0
+                  username: vlad
+                fileName: report.pdf
+                sizeBytes: 248193
+                contentType: application/pdf
+                caption: Посмотри этот документ
+                downloadUrl: /api/files/b57d6d11-e137-48e9-91f2-442dbacb1083
+                sentAt: '2026-11-27T12:00:00Z'
       groupCreated:
         name: GROUP_CREATED
         title: Подтверждение создания группы
@@ -609,6 +637,7 @@ operations:
       - $ref: '#/channels/messaging/messages/userCreated'
       - $ref: '#/channels/messaging/messages/pong'
       - $ref: '#/channels/messaging/messages/newMessage'
+      - $ref: '#/channels/messaging/messages/fileAvailable'
       - $ref: '#/channels/messaging/messages/groupCreated'
       - $ref: '#/channels/messaging/messages/groupsFound'
       - $ref: '#/channels/messaging/messages/groupJoined'
@@ -1009,8 +1038,7 @@ components:
             payload:
               $ref: '#/components/schemas/GetHistoryPayload'
     ConnectAck:
-      description: Успешное подтверждение CONNECT. userId генерируется на каждое активное соединение и удаляется при его
-        закрытии.
+      description: Успешное подтверждение CONNECT. userId и fileAccessToken действуют только для активной WebSocket-сессии.
       allOf:
         - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
         - type: object
@@ -1023,6 +1051,7 @@ components:
                 - userId
                 - username
                 - connectedAt
+                - fileAccessToken
               properties:
                 userId:
                   $ref: '#/components/schemas/Uuid'
@@ -1032,6 +1061,11 @@ components:
                   type: string
                   format: date-time
                   description: Время успешного подключения в UTC.
+                fileAccessToken:
+                  type: string
+                  minLength: 64
+                  maxLength: 64
+                  description: Секретный Bearer-токен для HTTP-загрузки и скачивания файлов; отзывается при отключении WebSocket.
     UserCreated:
       description: |
         Коррелированное подтверждение CREATE_USER. Ответ содержит имя учётной записи;
@@ -1123,6 +1157,52 @@ components:
                   type: string
                   format: date-time
                   description: Время создания уведомления в UTC.
+    FileAvailable:
+      description: Независимое уведомление о файле, временно доступном отправителю и получателю.
+      allOf:
+        - $ref: '#/components/schemas/ResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: FILE_AVAILABLE
+            requestId:
+              type: 'null'
+            payload:
+              type: object
+              required:
+                - messageId
+                - fileId
+                - sender
+                - fileName
+                - sizeBytes
+                - contentType
+                - caption
+                - downloadUrl
+                - sentAt
+              properties:
+                messageId:
+                  $ref: '#/components/schemas/Uuid'
+                fileId:
+                  $ref: '#/components/schemas/Uuid'
+                sender:
+                  $ref: '#/components/schemas/Sender'
+                fileName:
+                  type: string
+                sizeBytes:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                contentType:
+                  type: string
+                caption:
+                  type: string
+                  description: Текст, отправленный вместе с вложением; может быть пустым.
+                downloadUrl:
+                  type: string
+                  format: uri-reference
+                sentAt:
+                  type: string
+                  format: date-time
     GroupCreated:
       allOf:
         - $ref: '#/components/schemas/CorrelatedResponseEnvelope'

@@ -70,7 +70,8 @@ public sealed class ConnectCommandHandler(
             {
                 userId = user!.UserId,
                 username = user.Username,
-                connectedAt = user.ConnectedAt
+                connectedAt = user.ConnectedAt,
+                fileAccessToken = user.FileAccessToken
             }),
             cancellationToken);
     }

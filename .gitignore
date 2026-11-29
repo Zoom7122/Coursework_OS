@@ -6,6 +6,7 @@
 *.suo
 /logs/
 *.log
+/data/temporary-files/
 
 # Vue and Vite generated files
 client/node_modules/

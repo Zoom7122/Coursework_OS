@@ -35,6 +35,7 @@ function requestAuthMode(mode) {
   <aside class="setup-card">
     <h1 style="margin-bottom: 8%;">Подключение</h1>
 
+
     <div class="auth-mode-switch" role="group" aria-label="Режим учётной записи">
       <button type="button" :class="{ active: props.authMode === 'login' }" :disabled="props.isConnecting || props.isConnected" @click="requestAuthMode('login')">Вход</button>
       <button type="button" :class="{ active: props.authMode === 'signup' }" :disabled="props.isConnecting || props.isConnected" @click="requestAuthMode('signup')">Регистрация</button>
@@ -65,9 +66,8 @@ function requestAuthMode(mode) {
 
       <label v-if="props.isConnected" for="user-id">Ваш ID для сообщений</label>
       <input v-if="props.isConnected" id="user-id" :value="props.userId" readonly @focus="$event.target.select()" />
-      <p v-if="props.isConnected" class="field-hint">Передайте этот ID собеседнику для личной переписки.</p>
 
-      <button class="connect-button" :class="{ 'is-disconnect': props.isConnected }" type="submit" :disabled="props.isConnecting">
+      <button style="margin-top: 5%;" class="connect-button" :class="{ 'is-disconnect': props.isConnected }" type="submit" :disabled="props.isConnecting">
         <span v-if="props.isConnecting" class="button-spinner" />
         <span v-else class="button-indicator" />
         {{ props.isConnected ? 'Отключиться' : props.status === 'disconnecting' ? 'Отключаемся…' : props.status === 'authenticating' ? 'Проверяем вход…' : props.status === 'connecting' ? 'Подключаемся…' : props.authMode === 'signup' ? 'Создать аккаунт' : 'Войти' }}
