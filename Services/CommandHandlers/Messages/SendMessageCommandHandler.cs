@@ -46,25 +46,46 @@ public sealed class SendMessageCommandHandler(
             return;
         }
 
-        var message = new ProtocolEnvelope("NEW_MESSAGE", null, new NewMessageResponse(
-            Guid.NewGuid(), new MessageSender(sender.UserId, sender.Username), payload.DeliveryMode!,
-            "TEXT", payload.Content!, DateTime.UtcNow));
-
         if (payload.DeliveryMode == "BROADCAST")
         {
+            var sentAt = DateTime.UtcNow;
+            var messageId = Guid.NewGuid();
+            var message = CreateNewMessage(messageId, sender.UserId, sender.Username, payload, sentAt);
             await broadcast.HandleAsync(socket, message, cancellationToken);
+            await SendMessageSentAsync(socket, request.RequestId,
+                new MessageSentResponse(messageId, null, sentAt), cancellationToken);
             return;
         }
 
-        if (!Connections.TryGetUser(recipientId!.Value, out var recipient)
-            || !await Connections.SendToUserAsync(recipientId.Value, message, cancellationToken))
+        if (!Connections.TryGetUser(recipientId!.Value, out var recipient))
         {
             await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.UserNotFound, "User not found.", cancellationToken);
             return;
         }
 
-        history.AddDirect(sender.Username, recipient.Username, (NewMessageResponse)message.Payload);
+        var directSentAt = DateTime.UtcNow;
+        var directMessageId = Guid.NewGuid();
+        var directMessage = CreateNewMessage(directMessageId, sender.UserId, sender.Username, payload, directSentAt);
+        if (!await Connections.SendToUserAsync(recipientId.Value, directMessage, cancellationToken))
+        {
+            await SendErrorAsync(socket, request.RequestId, ProtocolErrorCodes.UserNotFound, "User not found.", cancellationToken);
+            return;
+        }
+
+        history.AddDirect(sender.Username, recipient.Username, (NewMessageResponse)directMessage.Payload);
+        await SendMessageSentAsync(socket, request.RequestId,
+            new MessageSentResponse(directMessageId, new MessageRecipient(recipient.UserId, recipient.Username), directSentAt),
+            cancellationToken);
     }
+
+    /// <summary>
+    /// Creates the independent notification sent to a message recipient.
+    /// </summary>
+    private static ProtocolEnvelope CreateNewMessage(
+        Guid messageId, Guid senderId, string senderName, SendMessagePayload payload, DateTime sentAt) =>
+        new("NEW_MESSAGE", null, new NewMessageResponse(
+            messageId, new MessageSender(senderId, senderName), payload.DeliveryMode!,
+            "TEXT", payload.Content!, sentAt));
 
     /// <summary>
     /// Checks the delivery mode, recipient, and supported text content for a message.
@@ -126,4 +147,14 @@ public sealed class SendMessageCommandHandler(
         string message,
         CancellationToken cancellationToken) =>
         Connections.SendJsonAsync(socket, new ProtocolEnvelope("ERROR", requestId, new ErrorResponse(code, message)), cancellationToken);
+
+    /// <summary>
+    /// Returns the server-assigned message ID and recipient details to the sender.
+    /// </summary>
+    private Task<bool> SendMessageSentAsync(
+        WebSocket socket,
+        Guid requestId,
+        MessageSentResponse response,
+        CancellationToken cancellationToken) =>
+        Connections.SendJsonAsync(socket, new ProtocolEnvelope("MESSAGE_SENT", requestId, response), cancellationToken);
 }

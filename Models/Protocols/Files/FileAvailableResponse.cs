@@ -1,7 +1,7 @@
 namespace MessagingServer.Models.Protocols;
 
 /// <summary>
-/// Describes a file that the server made available to an online recipient.
+/// Describes a file that the server made available to one or more online recipients.
 /// </summary>
 public sealed record FileAvailableResponse(
     Guid MessageId,
@@ -12,4 +12,6 @@ public sealed record FileAvailableResponse(
     string ContentType,
     string DownloadUrl,
     DateTimeOffset SentAt,
-    string Caption);
+    string Caption,
+    string DeliveryMode,
+    Guid? GroupId);

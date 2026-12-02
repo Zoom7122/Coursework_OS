@@ -111,8 +111,9 @@ channels:
           доставляет сообщение всем остальным активным соединениям. Для DIRECT
           recipientId должен быть непустым UUID, для BROADCAST он обязателен и
           равен null. Поддерживается только contentType TEXT. При успехе отдельного
-          ответа отправителю нет: адресат DIRECT или все остальные активные
-          соединения при BROADCAST получают NEW_MESSAGE с requestId null.
+          отправитель получает коррелированный MESSAGE_SENT с messageId и именем
+          адресата (recipient равен null для BROADCAST). Адресат DIRECT или все
+          остальные активные соединения при BROADCAST получают NEW_MESSAGE с requestId null.
           Неактивный DIRECT-получатель
           приводит к USER_NOT_FOUND.
         payload:
@@ -311,6 +312,27 @@ channels:
                 groupId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
                 offset: 0
                 limit: 50
+      getOnlineUsers:
+        name: GET_ONLINE_USERS
+        title: Получение списка пользователей онлайн
+        description: |
+          Требует зарегистрированного соединения. offset — неотрицательное число результатов,
+          пропускаемых после фильтрации. fields может быть null или пустой строкой для выдачи всех
+          пользователей; фильтр можно передать строкой или объектом только с name. Сервер ищет его как
+          подстроку username без учёта регистра. Ответ содержит все результаты после offset.
+        payload:
+          $ref: '#/components/schemas/GetOnlineUsersRequest'
+        examples:
+          - name: getOnlineUsers
+            summary: Поиск по части имени с пропуском результатов
+            payload:
+              version: 1
+              type: GET_ONLINE_USERS
+              requestId: 25d126ef-f719-43ac-8d58-56c7257804c0
+              payload:
+                offset: 0
+                fields:
+                  name: ali
       connectAck:
         name: CONNECT_ACK
         title: Подтверждение подключения
@@ -344,6 +366,24 @@ channels:
               requestId: 6112bf88-1375-43c3-a9a3-3ab6fddc19fd
               payload:
                 username: new-user
+      messageSent:
+        name: MESSAGE_SENT
+        title: Подтверждение отправки сообщения
+        description: Коррелированный ответ SEND_MESSAGE. Для DIRECT содержит userId и username адресата; для BROADCAST recipient равен null.
+        payload:
+          $ref: '#/components/schemas/MessageSent'
+        examples:
+          - name: directMessageSent
+            payload:
+              version: 1
+              type: MESSAGE_SENT
+              requestId: 56b5258c-07a0-4e86-9dc8-00f3c749f2de
+              payload:
+                messageId: a0d16bb4-895a-4a4d-a48e-209e16f95e6b
+                recipient:
+                  userId: 8d2f70a8-1997-4cbf-9ba1-c15d55ca4d84
+                  username: alisa
+                sentAt: '2026-11-24T18:00:00Z'
       pong:
         name: PONG
         title: Ответ на проверку соединения
@@ -388,7 +428,9 @@ channels:
         description: |
           Независимое уведомление с requestId null. Файл уже сохранён во временном
           хранилище сервера; downloadUrl требует Authorization Bearer с fileAccessToken
-          из CONNECT_ACK. Файл доступен только отправителю и получателю до перезапуска.
+          из CONNECT_ACK. До перезапуска файл доступен отправителю и тем адресатам,
+          которым сервер доставил уведомление. BROADCAST исключает отправителя; GROUP
+          содержит groupId и доставляется активным участникам группы.
         payload:
           $ref: '#/components/schemas/FileAvailable'
         examples:
@@ -407,6 +449,8 @@ channels:
                 sizeBytes: 248193
                 contentType: application/pdf
                 caption: Посмотри этот документ
+                deliveryMode: DIRECT
+                groupId:
                 downloadUrl: /api/files/b57d6d11-e137-48e9-91f2-442dbacb1083
                 sentAt: '2026-11-27T12:00:00Z'
       groupCreated:
@@ -456,6 +500,22 @@ channels:
                   - groupId: e724c6fd-78b2-4432-90cb-97f56b8ec812
                     groupName: Общий чат
                     isPrivate: false
+      onlineUsersFound:
+        name: ONLINE_USERS_FOUND
+        title: Список пользователей онлайн
+        description: Коррелированный ответ на GET_ONLINE_USERS. Содержит активные подключения и не включает отправителя запроса.
+        payload:
+          $ref: '#/components/schemas/OnlineUsersFound'
+        examples:
+          - name: onlineUsersFound
+            payload:
+              version: 1
+              type: ONLINE_USERS_FOUND
+              requestId: 25d126ef-f719-43ac-8d58-56c7257804c0
+              payload:
+                users:
+                  - userId: 9506179c-356e-496e-b3e6-0897032a6d87
+                    username: alisa
       groupJoined:
         name: GROUP_JOINED
         title: Подтверждение вступления в группу
@@ -625,6 +685,7 @@ operations:
       - $ref: '#/channels/messaging/messages/leaveGroup'
       - $ref: '#/channels/messaging/messages/sendGroupMessage'
       - $ref: '#/channels/messaging/messages/getHistory'
+      - $ref: '#/channels/messaging/messages/getOnlineUsers'
   clientReceives:
     action: receive
     channel:
@@ -635,11 +696,13 @@ operations:
     messages:
       - $ref: '#/channels/messaging/messages/connectAck'
       - $ref: '#/channels/messaging/messages/userCreated'
+      - $ref: '#/channels/messaging/messages/messageSent'
       - $ref: '#/channels/messaging/messages/pong'
       - $ref: '#/channels/messaging/messages/newMessage'
       - $ref: '#/channels/messaging/messages/fileAvailable'
       - $ref: '#/channels/messaging/messages/groupCreated'
       - $ref: '#/channels/messaging/messages/groupsFound'
+      - $ref: '#/channels/messaging/messages/onlineUsersFound'
       - $ref: '#/channels/messaging/messages/groupJoined'
       - $ref: '#/channels/messaging/messages/groupLeft'
       - $ref: '#/channels/messaging/messages/groupMessage'
@@ -910,6 +973,33 @@ components:
           properties:
             conversationType:
               const: GROUP
+    GetOnlineUsersPayload:
+      type: object
+      description: Смещение в списке онлайн-пользователей и необязательный фильтр по имени.
+      additionalProperties: false
+      required:
+        - offset
+        - fields
+      properties:
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Количество совпавших пользователей, пропускаемых перед результатами.
+        fields:
+          description: null, пустая строка или пустой объект возвращают всех; фильтр поддерживает только name.
+          oneOf:
+            - type: string
+              description: Текст для поиска как подстроки username; пустая строка возвращает всех.
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              properties:
+                name:
+                  type:
+                    - string
+                    - 'null'
+                  description: Подстрока username. Пустое или null значение отключает фильтрацию.
     SendGroupMessagePayload:
       type: object
       description: Идентификатор группы и текст для SEND_GROUP_MESSAGE.
@@ -1037,6 +1127,15 @@ components:
               const: GET_HISTORY
             payload:
               $ref: '#/components/schemas/GetHistoryPayload'
+    GetOnlineUsersRequest:
+      allOf:
+        - $ref: '#/components/schemas/RequestEnvelope'
+        - type: object
+          properties:
+            type:
+              const: GET_ONLINE_USERS
+            payload:
+              $ref: '#/components/schemas/GetOnlineUsersPayload'
     ConnectAck:
       description: Успешное подтверждение CONNECT. userId и fileAccessToken действуют только для активной WebSocket-сессии.
       allOf:
@@ -1119,6 +1218,19 @@ components:
         username:
           type: string
           minLength: 1
+    MessageRecipient:
+      type: object
+      description: Получатель сообщения: временный userId активного соединения и имя пользователя.
+      additionalProperties: false
+      required:
+        - userId
+        - username
+      properties:
+        userId:
+          $ref: '#/components/schemas/Uuid'
+        username:
+          type: string
+          minLength: 1
     NewMessage:
       description: Независимое уведомление о доставленном текстовом сообщении. DIRECT хранится в истории; BROADCAST остаётся только онлайн-доставкой.
       allOf:
@@ -1157,8 +1269,33 @@ components:
                   type: string
                   format: date-time
                   description: Время создания уведомления в UTC.
+    MessageSent:
+      description: Коррелированный ответ SEND_MESSAGE. recipient присутствует для DIRECT и равен null для BROADCAST.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: MESSAGE_SENT
+            payload:
+              type: object
+              additionalProperties: false
+              required:
+                - messageId
+                - recipient
+                - sentAt
+              properties:
+                messageId:
+                  $ref: '#/components/schemas/Uuid'
+                recipient:
+                  oneOf:
+                    - $ref: '#/components/schemas/MessageRecipient'
+                    - type: 'null'
+                sentAt:
+                  type: string
+                  format: date-time
     FileAvailable:
-      description: Независимое уведомление о файле, временно доступном отправителю и получателю.
+      description: Независимое уведомление о файле, временно доступном отправителю и адресатам с доставленным уведомлением.
       allOf:
         - $ref: '#/components/schemas/ResponseEnvelope'
         - type: object
@@ -1177,6 +1314,8 @@ components:
                 - sizeBytes
                 - contentType
                 - caption
+                - deliveryMode
+                - groupId
                 - downloadUrl
                 - sentAt
               properties:
@@ -1197,6 +1336,14 @@ components:
                 caption:
                   type: string
                   description: Текст, отправленный вместе с вложением; может быть пустым.
+                deliveryMode:
+                  type: string
+                  enum: [DIRECT, BROADCAST, GROUP]
+                groupId:
+                  oneOf:
+                    - $ref: '#/components/schemas/Uuid'
+                    - type: 'null'
+                  description: Указывается для GROUP; для остальных режимов равен null.
                 downloadUrl:
                   type: string
                   format: uri-reference
@@ -1229,6 +1376,36 @@ components:
                   type: array
                   items:
                     $ref: '#/components/schemas/GroupSummary'
+    OnlineUserSummary:
+      type: object
+      description: Пользователь с активным WebSocket-соединением.
+      additionalProperties: false
+      required:
+        - userId
+        - username
+      properties:
+        userId:
+          $ref: '#/components/schemas/Uuid'
+        username:
+          type: string
+          minLength: 1
+    OnlineUsersFound:
+      description: Список онлайн-пользователей, исключающий отправителя GET_ONLINE_USERS.
+      allOf:
+        - $ref: '#/components/schemas/CorrelatedResponseEnvelope'
+        - type: object
+          properties:
+            type:
+              const: ONLINE_USERS_FOUND
+            payload:
+              type: object
+              required:
+                - users
+              properties:
+                users:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/OnlineUserSummary'
     GroupJoined:
       allOf:
         - $ref: '#/components/schemas/CorrelatedResponseEnvelope'

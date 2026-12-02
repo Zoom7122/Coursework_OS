@@ -89,6 +89,19 @@ public sealed class ConnectionManager
         _usersById.TryGetValue(userId, out user!);
 
     /// <summary>
+    /// Returns matching connected users except the requesting user, ordered by username.
+    /// </summary>
+    public IReadOnlyList<OnlineUserSummary> GetOnlineUsers(Guid excludedUserId, string? nameFilter, int offset) =>
+        _usersById.Values
+            .Where(user => user.UserId != excludedUserId && user.Socket.State == WebSocketState.Open)
+            .Where(user => string.IsNullOrWhiteSpace(nameFilter)
+                || user.Username.Contains(nameFilter.Trim(), StringComparison.OrdinalIgnoreCase))
+            .OrderBy(user => user.Username, StringComparer.OrdinalIgnoreCase)
+            .Skip(offset)
+            .Select(user => new OnlineUserSummary(user.UserId, user.Username))
+            .ToArray();
+
+    /// <summary>
     /// Finds an active WebSocket session by its private HTTP file access token.
     /// </summary>
     public bool TryGetUserByFileAccessToken(string token, out ConnectedUser user) =>

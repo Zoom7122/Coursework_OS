@@ -32,7 +32,7 @@ public sealed class TemporaryFileStore
     public async Task<StoredFileMetadata> SaveAsync(
         IFormFile upload,
         ConnectedUser sender,
-        ConnectedUser recipient,
+        IEnumerable<string> recipientUsernames,
         CancellationToken cancellationToken)
     {
         var fileId = Guid.NewGuid();
@@ -59,7 +59,7 @@ public sealed class TemporaryFileStore
             NormalizeContentType(upload.ContentType),
             upload.Length,
             sender.Username,
-            recipient.Username,
+            new HashSet<string>(recipientUsernames, StringComparer.Ordinal),
             DateTimeOffset.UtcNow);
 
         if (_files.TryAdd(fileId, metadata)) return metadata;
@@ -73,6 +73,19 @@ public sealed class TemporaryFileStore
     /// </summary>
     public bool TryGetFile(Guid fileId, out StoredFileMetadata metadata) =>
         _files.TryGetValue(fileId, out metadata!);
+
+    /// <summary>
+    /// Restricts download access to recipients whose WebSocket notifications were delivered.
+    /// </summary>
+    public void SetRecipients(Guid fileId, IEnumerable<string> recipientUsernames)
+    {
+        if (!_files.TryGetValue(fileId, out var current)) return;
+        var updated = current with
+        {
+            RecipientUsernames = new HashSet<string>(recipientUsernames, StringComparer.Ordinal)
+        };
+        _files.TryUpdate(fileId, updated, current);
+    }
 
     /// <summary>
     /// Builds the server-side absolute path from a server-generated storage name.

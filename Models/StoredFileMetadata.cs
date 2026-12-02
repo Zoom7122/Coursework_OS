@@ -10,5 +10,5 @@ public sealed record StoredFileMetadata(
     string ContentType,
     long SizeBytes,
     string SenderUsername,
-    string RecipientUsername,
+    IReadOnlySet<string> RecipientUsernames,
     DateTimeOffset UploadedAt);

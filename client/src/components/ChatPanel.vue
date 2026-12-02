@@ -37,9 +37,11 @@ function addChatMessage(message) {
   messages.value.push({
     id: message.id ?? messageId ?? nextMessageId++,
     messageId,
+    requestId: message.requestId,
     kind: message.kind,
     sender: message.sender || 'Неизвестный пользователь',
     recipient: message.recipient,
+    recipientId: message.recipientId,
     groupId: message.groupId,
     groupName: message.groupName,
     isBroadcast: message.isBroadcast,
@@ -65,9 +67,47 @@ async function sendMessage() {
   if (!isValidUuid(cleanRecipient)) return addSystemMessage('Укажите корректный ID получателя.', 'error')
 
   if (file) {
-    isUploadingFile.value = true
-    try {
-      const uploaded = await uploadFile(file, cleanRecipient, content)
+    await sendAttachment({ deliveryMode: 'DIRECT', recipientId: cleanRecipient })
+    return
+  }
+
+  try {
+    const requestId = props.sendCommand('SEND_MESSAGE', {
+      recipientId: cleanRecipient,
+      deliveryMode: 'DIRECT',
+      contentType: 'TEXT',
+      content,
+    })
+    addChatMessage({
+      kind: 'outgoing', sender: props.username.trim(), recipientId: cleanRecipient, requestId, content,
+    })
+    draft.value = ''
+  } catch {
+    addSystemMessage('Сообщение не удалось отправить.', 'error')
+  }
+}
+
+/** Replaces the temporary recipient ID with the server-confirmed username. */
+function handleMessageSent(requestId, payload) {
+  if (!requestId) return
+  const message = messages.value.find(item => item.requestId === requestId)
+  if (!message) return
+
+  message.messageId = payload.messageId || message.messageId
+  message.recipient = payload.recipient?.username || message.recipient
+  message.recipientId = payload.recipient?.userId || message.recipientId
+  message.time = new Date(payload.sentAt || message.time)
+  message.requestId = null
+}
+
+/** Uploads a selected file and shows it locally when the server does not echo it. */
+async function sendAttachment(target) {
+  const file = selectedFile.value
+  if (!file || isUploadingFile.value) return
+  isUploadingFile.value = true
+  try {
+    const uploaded = await uploadFile(file, target, draft.value.trim())
+    if (target.deliveryMode === 'DIRECT') {
       addChatMessage({
         kind: 'outgoing',
         messageId: uploaded.fileId,
@@ -76,40 +116,30 @@ async function sendMessage() {
         sizeBytes: uploaded.sizeBytes ?? file.size,
         contentType: uploaded.contentType || file.type || 'application/octet-stream',
         sender: props.username.trim(),
-        recipient: cleanRecipient,
+        recipientId: target.recipientId,
         content: uploaded.caption || '',
         sentAt: uploaded.sentAt,
       })
-      clearSelectedFile()
-      draft.value = ''
-    } catch (error) {
-      addSystemMessage(error.message || 'Файл не удалось отправить.', 'error')
-    } finally {
-      isUploadingFile.value = false
+    } else if (target.deliveryMode === 'BROADCAST') {
+      addSystemMessage('Файл отправлен всем подключённым пользователям.')
     }
-    return
-  }
-
-  try {
-    props.sendCommand('SEND_MESSAGE', {
-      recipientId: cleanRecipient,
-      deliveryMode: 'DIRECT',
-      contentType: 'TEXT',
-      content,
-    })
-    addChatMessage({ kind: 'outgoing', sender: props.username.trim(), recipient: cleanRecipient, content })
+    clearSelectedFile()
     draft.value = ''
-  } catch {
-    addSystemMessage('Сообщение не удалось отправить.', 'error')
+  } catch (error) {
+    addSystemMessage(error.message || 'Файл не удалось отправить.', 'error')
+  } finally {
+    isUploadingFile.value = false
   }
 }
 
 /** Uploads one attachment and its optional caption through the HTTP file API. */
-async function uploadFile(file, recipientId, caption) {
+async function uploadFile(file, target, caption) {
   if (!props.fileAccessToken) throw new Error('Токен файловой сессии отсутствует.')
 
   const form = new FormData()
-  form.append('recipientId', recipientId)
+  form.append('deliveryMode', target.deliveryMode)
+  if (target.recipientId) form.append('recipientId', target.recipientId)
+  if (target.groupId) form.append('groupId', target.groupId)
   form.append('caption', caption)
   form.append('file', file, file.name)
 
@@ -195,10 +225,11 @@ function formatFileSize(sizeBytes) {
   return `${(sizeBytes / (1024 * 1024)).toFixed(1)} МиБ`
 }
 
-/** Sends the draft message to all users connected to the server. */
-function sendToAll() {
+/** Sends the draft text or selected attachment to all other connected users. */
+async function sendToAll() {
   const content = draft.value.trim()
   if (!props.isConnected) return addSystemMessage('Сначала подключитесь к серверу.', 'error')
+  if (selectedFile.value) return sendAttachment({ deliveryMode: 'BROADCAST' })
   if (!content) return
   try {
     props.sendCommand('SEND_MESSAGE', {
@@ -207,18 +238,20 @@ function sendToAll() {
       contentType: 'TEXT',
       content,
     })
-    addChatMessage({ kind: 'outgoing', sender: props.username.trim(), isBroadcast: true, content })
     draft.value = ''
   } catch {
     addSystemMessage('Сообщение не удалось отправить всем.', 'error')
   }
 }
 
-/** Sends the draft message to the group selected in the group panel. */
-function sendGroupMessage() {
+/** Sends the draft text or selected attachment to the active group. */
+async function sendGroupMessage() {
   const content = draft.value.trim()
   if (!props.isConnected) return addSystemMessage('Сначала подключитесь к серверу.', 'error')
-  if (!props.activeGroup || !content) return
+  if (!props.activeGroup || (!content && !selectedFile.value)) return
+  if (selectedFile.value) {
+    return sendAttachment({ deliveryMode: 'GROUP', groupId: props.activeGroup })
+  }
   try {
     props.sendCommand('SEND_GROUP_MESSAGE', { groupId: props.activeGroup, content })
     draft.value = ''
@@ -269,6 +302,11 @@ function clearHistory() {
   messages.value = messages.value.filter(message => !message.isHistory)
 }
 
+/** Sets the direct-message recipient from an online-user selection. */
+function setRecipientId(userId) {
+  if (isValidUuid(userId)) recipient.value = userId
+}
+
 /** Formats a message timestamp for display in the chat. */
 function formatTime(date) {
   return new Intl.DateTimeFormat('ru-RU', {
@@ -277,7 +315,7 @@ function formatTime(date) {
   }).format(date)
 }
 
-defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
+defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory, setRecipientId, handleMessageSent })
 </script>
 
 <template>
@@ -299,7 +337,7 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
           <div v-if="message.kind === 'incoming'" class="message-avatar" aria-hidden="true">{{ message.sender.charAt(0).toUpperCase() }}</div>
           <div class="message-body">
             <div class="message-meta">
-              <span>{{ message.groupId ? (message.kind === 'outgoing' ? `Вы · ${message.groupName}` : `${message.sender} · ${message.groupName}`) : (message.kind === 'outgoing' ? (message.isBroadcast ? 'Вы · всем' : `Вы → ${message.recipient}`) : (message.isBroadcast ? `${message.sender} · всем` : message.sender)) }}</span>
+              <span>{{ message.groupId ? (message.kind === 'outgoing' ? `Вы · ${message.groupName}` : `${message.sender} · ${message.groupName}`) : (message.kind === 'outgoing' ? (message.isBroadcast ? 'Вы · всем' : `Вы → ${message.recipient || message.recipientId || 'получателю'}`) : (message.isBroadcast ? `${message.sender} · всем` : message.sender)) }}</span>
               <time>{{ formatTime(message.time) }}</time>
             </div>
             <p v-if="message.content" class="message-bubble">{{ message.content }}</p>
@@ -353,8 +391,8 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
           class="attachment-button"
           type="button"
           :disabled="!props.isConnected || isUploadingFile"
-          aria-label="Прикрепить файл к личному сообщению"
-          title="Прикрепить файл к личному сообщению (максимум 25 МиБ)"
+          aria-label="Прикрепить файл к сообщению"
+          title="Прикрепить файл к личному сообщению, группе или рассылке (максимум 25 МиБ)"
           @click="openFilePicker"
         >
           <span aria-hidden="true">📎</span>
@@ -370,24 +408,24 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
         <button
           class="group-send-button"
           type="button"
-          :disabled="!props.isConnected || !props.activeGroup || !draft.trim() || selectedFile || isUploadingFile"
+          :disabled="!props.isConnected || !props.activeGroup || (!draft.trim() && !selectedFile) || isUploadingFile"
           :aria-label="props.activeGroup ? `Отправить сообщение в группу ${props.activeGroupName}` : 'Выберите группу для отправки сообщения'"
-          :title="selectedFile ? 'Файлы можно отправлять только в личном чате' : 'Отправить сообщение в выбранную группу'"
+          :title="'Отправить сообщение или файл в выбранную группу'"
           @click="sendGroupMessage"
         >
-          <span class="group-send-label">В группу</span>
-          <span class="group-send-short">Группа</span>
+          <span class="group-send-label">{{ selectedFile ? 'Файл в группу' : 'В группу' }}</span>
+          <span class="group-send-short">{{ selectedFile ? 'Файл' : 'Группа' }}</span>
         </button>
         <button
           class="broadcast-button"
           type="button"
-          :disabled="!props.isConnected || !draft.trim() || selectedFile || isUploadingFile"
+          :disabled="!props.isConnected || (!draft.trim() && !selectedFile) || isUploadingFile"
           aria-label="Отправить сообщение всем пользователям"
-          :title="selectedFile ? 'Файлы можно отправлять только в личном чате' : 'Отправить сообщение всем подключённым пользователям'"
+          :title="'Отправить сообщение или файл всем подключённым пользователям, кроме себя'"
           @click="sendToAll"
         >
-          <span class="broadcast-label">Отправить всем</span>
-          <span class="broadcast-short">Всем</span>
+          <span class="broadcast-label">{{ selectedFile ? 'Файл всем' : 'Отправить всем' }}</span>
+          <span class="broadcast-short">{{ selectedFile ? 'Файл' : 'Всем' }}</span>
         </button>
         <button class="send-button" type="submit" :disabled="!props.isConnected || !recipient.trim() || (!draft.trim() && !selectedFile) || isUploadingFile" aria-label="Отправить сообщение">
           <span>{{ isUploadingFile ? 'Загружаем…' : selectedFile ? 'Отправить файл' : 'Отправить' }}</span>
@@ -399,154 +437,172 @@ defineExpose({ addSystemMessage, addChatMessage, addHistoryPage, clearHistory })
 </template>
 
 <style scoped>
-.online-label span { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #626a77; }
-
-.online-label span { background: var(--green); box-shadow: 0 0 14px rgba(84, 214, 162, 0.55); }
-
-.chat-card { border: 1px solid rgba(255, 255, 255, 0.035); border-radius: 22px; background: linear-gradient(160deg, rgba(25, 29, 37, 0.97), rgba(18, 21, 27, 0.98)); box-shadow: 0 24px 70px rgba(0, 0, 0, 0.22); }
-
-.recipient-field input {
-  width: 100%;
-  height: 43px;
-  border: 1px solid transparent;
-  border-radius: 11px;
-  outline: none;
-  background: #101319;
-  color: #e8eaf0;
-  font-size: 12px;
-  box-shadow: inset 0 1px 5px rgba(0, 0, 0, 0.2);
-  transition: background 0.18s, box-shadow 0.18s;
+.chat-card {
+  display: flex;
+  min-height: 680px;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
 }
 
-.recipient-field input::placeholder, .composer textarea::placeholder { color: #596271; }
+.empty-state {
+  display: grid;
+  flex: 1;
+  min-height: 300px;
+  place-items: center;
+  padding: 24px;
+}
+.empty-state::after { content: 'Сообщений пока нет'; color: var(--subtle); font-size: 14px; }
+.empty-illustration { display: none; }
 
-.recipient-field input:focus, .composer textarea:focus { background: #141821; box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.14); }
-
-.chat-card { display: flex; min-height: 680px; flex-direction: column; overflow: hidden; }
-
-.chat-header { display: flex; min-height: 88px; align-items: center; justify-content: space-between; padding: 18px 25px; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04); }
-
-.chat-heading { display: flex; align-items: center; gap: 13px; }
-
-.chat-avatar, .message-avatar { display: grid; flex: 0 0 auto; place-items: center; border-radius: 14px; background: #20242d; color: #929aa8; font: 700 15px 'Manrope', sans-serif; }
-
-.chat-avatar { width: 43px; height: 43px; font-size: 17px; transition: background 0.2s, color 0.2s; }
-
-.chat-avatar.avatar-active { background: #27233d; color: #b9afff; }
-
-.chat-header .card-eyebrow { margin: 0 0 4px; }
-
-.chat-header h2 { margin: 0; color: #e7e8ef; font: 700 15px 'Manrope', sans-serif; letter-spacing: -0.3px; }
-
-.online-label { display: inline-flex; align-items: center; gap: 8px; padding: 8px 11px; border-radius: 20px; background: rgba(84, 214, 162, 0.06); color: #78c9a9; font-size: 10px; font-weight: 600; }
-
-.online-label span { width: 6px; height: 6px; }
-
-.empty-state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; min-height: 310px; padding: 30px; color: var(--muted); text-align: center; }
-
-.empty-illustration { position: relative; width: 110px; height: 85px; margin-bottom: 19px; filter: drop-shadow(0 10px 25px rgba(0, 0, 0, 0.25)); }
-
-.bubble { position: absolute; display: block; border-radius: 16px; background: #212530; }
-
-.bubble-one { top: 4px; left: 14px; width: 67px; height: 45px; transform: rotate(-7deg); }
-
-.bubble-two { right: 6px; bottom: 9px; width: 61px; height: 40px; background: #2b2841; transform: rotate(6deg); }
-
-.bubble-three { position: absolute; top: 12px; right: 17px; color: #9991d6; font: 700 14px 'Manrope', sans-serif; letter-spacing: 2px; }
-
-.empty-state h3 { margin-bottom: 7px; color: #d5d7e0; font: 700 14px 'Manrope', sans-serif; }
-
-.empty-state p { max-width: 250px; margin: 0; color: #747d8a; font-size: 11px; line-height: 1.65; }
-
-.message-list { display: flex; flex: 1; flex-direction: column; gap: 16px; min-height: 310px; max-height: 480px; overflow-y: auto; padding: 23px 27px; scrollbar-color: #343947 transparent; scrollbar-width: thin; }
-
-.message-row { display: flex; align-items: flex-end; gap: 9px; max-width: 82%; }
-
+.message-list {
+  display: flex;
+  flex: 1;
+  min-height: 300px;
+  max-height: 480px;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 16px;
+  scrollbar-color: #555 #222;
+  scrollbar-width: thin;
+}
+.message-row { display: flex; max-width: 85%; align-items: flex-end; gap: 8px; }
 .message-outgoing { align-self: flex-end; justify-content: flex-end; }
-
 .message-incoming { align-self: flex-start; }
-
-.message-avatar { width: 27px; height: 27px; border-radius: 9px; background: #20242d; color: #a0a7b3; font-size: 10px; }
-
+.message-avatar {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #222;
+  color: var(--muted);
+  font-size: 11px;
+}
 .message-body { min-width: 0; }
-
-.message-meta { display: flex; align-items: center; gap: 8px; margin: 0 2px 6px; color: #8a93a1; font-size: 9px; }
-
+.message-meta { display: flex; align-items: center; gap: 8px; margin: 0 2px 5px; color: var(--muted); font-size: 11px; }
 .message-outgoing .message-meta { justify-content: flex-end; }
+.message-meta time, .system-message time { color: var(--subtle); font-size: 10px; }
+.message-bubble {
+  max-width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  border: 1px solid #353535;
+  border-radius: 3px;
+  background: #242424;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.message-outgoing .message-bubble { background: #303030; }
 
-.message-meta time, .system-message time { color: #646d7a; font-size: 9px; }
+.attachment-bubble {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #1a1a1a;
+}
+.message-outgoing .attachment-bubble { background: #282828; }
+.attachment-details { display: grid; min-width: 0; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 3px 6px; }
+.attachment-icon { grid-row: span 2; font-size: 14px; }
+.attachment-name, .selected-file-name { overflow-wrap: anywhere; color: var(--ink); font-size: 12px; }
+.attachment-size { color: var(--muted); font-size: 11px; }
+.attachment-download-button, .attachment-button, .broadcast-button, .group-send-button, .send-button {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid #444;
+  border-radius: 3px;
+  background: #303030;
+  color: var(--ink);
+  font-size: 12px;
+}
+.attachment-download-button:hover:not(:disabled), .attachment-button:hover:not(:disabled), .broadcast-button:hover:not(:disabled), .group-send-button:hover:not(:disabled), .send-button:hover:not(:disabled) { background: #3a3a3a; }
+.attachment-download-button:disabled, .attachment-button:disabled, .broadcast-button:disabled, .group-send-button:disabled, .send-button:disabled { border-color: #303030; background: #222; color: #777; }
 
-.message-bubble { margin: 0; padding: 11px 14px; border-radius: 14px 14px 14px 4px; background: #20242c; color: #d2d5dd; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
-
-.message-outgoing .message-bubble { border-radius: 14px 14px 4px 14px; background: #302c4a; color: #e1deff; }
-
-.attachment-bubble { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; margin-top: 8px; padding: 10px 12px; border: 1px solid rgba(255, 255, 255, 0.06); border-radius: 12px; background: #171b23; }
-
-.message-outgoing .attachment-bubble { background: #292640; }
-
-.attachment-details { display: grid; min-width: 0; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 3px 7px; }
-
-.attachment-icon { grid-row: span 2; font-size: 15px; }
-
-.attachment-name, .selected-file-name { overflow-wrap: anywhere; color: #e1e3eb; font-size: 10px; font-weight: 650; }
-
-.attachment-size { color: #838c9a; font-size: 9px; }
-
-.attachment-download-button { min-height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: #383351; color: #dedaff; font-size: 9px; font-weight: 700; }
-
-.attachment-download-button:hover:not(:disabled) { background: #494263; }
-
-.attachment-download-button:disabled { cursor: wait; opacity: 0.65; }
-
-.system-message { display: flex; align-items: center; gap: 7px; align-self: center; max-width: 92%; padding: 7px 11px; border-radius: 20px; background: #181b21; color: #858e9b; font-size: 9px; line-height: 1.45; text-align: center; }
-
+.system-message {
+  display: flex;
+  max-width: 92%;
+  align-items: center;
+  align-self: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #202020;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+}
 .system-message time { flex: 0 0 auto; }
+.system-error { border-color: #514040; background: #2a2020; color: #d4aaaa; }
 
-.system-error { background: #2b1b20; color: #ed9ca2; }
-
-.composer { padding: 15px 22px 17px; background: #14171d; box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.045); }
-
-.recipient-field { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
-
-.recipient-field > span { color: #818a98; font-size: 10px; font-weight: 700; }
-
-.recipient-field input { width: 300px; max-width: 100%; height: 31px; padding: 0 10px; border-radius: 9px; font-size: 11px; }
-
-.recipient-field input:disabled { color: #69727e; background: #171a20; }
-
-.composer-row { display: flex; align-items: flex-end; gap: 9px; }
-
+.composer { padding: 12px; border-top: 1px solid var(--line); background: #181818; }
+.recipient-field { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.recipient-field > span { color: var(--muted); font-size: 12px; }
+.recipient-field input {
+  width: 300px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #111;
+  color: var(--ink);
+  font-size: 12px;
+}
+.recipient-field input::placeholder, .composer textarea::placeholder { color: #777; }
+.recipient-field input:focus, .composer textarea:focus { border-color: #777; outline: none; }
+.recipient-field input:disabled, .composer textarea:disabled { color: #777; background: #1d1d1d; }
 .file-input-hidden { display: none; }
-
-.selected-file { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 10px; padding: 8px 11px; border: 1px solid rgba(139, 124, 255, 0.18); border-radius: 9px; background: rgba(139, 124, 255, 0.07); }
-
-.selected-file button { flex: 0 0 auto; width: 24px; height: 24px; border: 0; border-radius: 7px; background: #2a2737; color: #c9c2ff; font-size: 16px; line-height: 1; }
-
-.attachment-button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 6px; height: 41px; padding: 0 12px; border: 0; border-radius: 10px; background: #20232d; color: #b8b2e3; font-size: 10px; font-weight: 700; }
-
-.attachment-button:hover:not(:disabled) { background: #2a293c; color: #efedff; }
-
-.attachment-button:disabled { background: #1a1d23; color: #646d79; }
-
-.composer textarea { width: 100%; min-height: 41px; max-height: 110px; resize: vertical; padding: 11px 13px; border: 1px solid transparent; border-radius: 12px; outline: none; background: #0f1217; color: #e4e6ec; font-size: 11px; line-height: 1.5; box-shadow: inset 0 1px 5px rgba(0, 0, 0, 0.22); transition: background 0.18s, box-shadow 0.18s; }
-
-.composer textarea:disabled { color: #747d89; background: #181b21; }
-
-.broadcast-button, .group-send-button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; height: 41px; padding: 0 12px; border: 0; border-radius: 10px; background: #20232d; color: #c3bcff; font-size: 10px; font-weight: 700; transition: background 0.18s, color 0.18s; }
-
-.broadcast-button:hover:not(:disabled), .group-send-button:hover:not(:disabled) { background: #2a293c; color: #efedff; }
-
-.broadcast-button:disabled, .group-send-button:disabled { background: #1a1d23; color: #646d79; }
-
+.selected-file { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 3px; background: #222; }
+.selected-file button { width: 26px; height: 26px; border: 1px solid var(--line); border-radius: 3px; background: #303030; color: var(--ink); font-size: 16px; }
+.composer-row { display: flex; align-items: flex-end; gap: 6px; }
+.composer textarea {
+  width: 100%;
+  min-width: 80px;
+  min-height: 36px;
+  max-height: 110px;
+  flex: 1;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #111;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
 .broadcast-short, .group-send-short { display: none; }
+.send-button { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 7px; }
+.send-arrow { font-size: 14px; }
+.composer-hint { margin: 7px 0 0; color: var(--subtle); font-size: 11px; }
 
-.send-button { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 10px; height: 41px; padding: 0 13px; border: 0; border-radius: 10px; background: linear-gradient(110deg, #897aff, #7061e6); color: #fff; font-size: 10px; font-weight: 750; box-shadow: 0 6px 20px rgba(116, 97, 240, 0.19); transition: filter 0.18s, transform 0.18s; }
+@media (max-width: 900px) {
+  .chat-card { min-height: 560px; }
+  .composer-row { flex-wrap: wrap; }
+  .composer textarea { order: -1; flex: 1 0 100%; }
+}
 
-.send-button:hover:not(:disabled) { filter: brightness(1.1); transform: translateY(-1px); }
-
-.send-button:disabled { background: #393b49; color: #85899a; box-shadow: none; }
-
-.send-arrow { font-size: 15px; font-weight: 500; }
-
-.composer-hint { margin: 8px 0 0; color: #656e7b; font-size: 9px; }
+@media (max-width: 520px) {
+  .chat-card { min-height: 520px; }
+  .message-list { padding: 10px; }
+  .message-row { max-width: 95%; }
+  .recipient-field { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .recipient-field input { width: 100%; }
+  .broadcast-label, .group-send-label { display: none; }
+  .broadcast-short, .group-send-short { display: inline; }
+}
 </style>

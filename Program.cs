@@ -19,6 +19,7 @@ builder.Services.AddSingleton<IMessageCommandHandler, ConnectCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, CreateUserCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, PingCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, DisconnectCommandHandler>();
+builder.Services.AddSingleton<IMessageCommandHandler, GetOnlineUsersCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, SendMessageCommandHandler>();
 builder.Services.AddSingleton<BroadcastMessageCommandHandler>();
 builder.Services.AddSingleton<IMessageCommandHandler, CreateGroupCommandHandler>();

@@ -1,26 +1,23 @@
 :root {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  color: #e8eaf0;
-  background: #0b0d11;
+  font-family: Arial, Helvetica, sans-serif;
+  color: #dedede;
+  background: #111;
+  color-scheme: dark;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  font-optical-sizing: auto;
-  font-weight: 400;
-  color-scheme: dark;
-  --ink: #e8eaf0;
-  --muted: #8d95a3;
-  --subtle: #687180;
-  --surface: #14171d;
-  --surface-raised: #191d25;
-  --surface-soft: #101319;
-  --accent: #8b7cff;
-  --accent-bright: #a79aff;
-  --accent-dark: #7162ec;
-  --green: #54d6a2;
-  --danger: #ff777f;
-  --line: rgba(255, 255, 255, 0.055);
+  --ink: #dedede;
+  --muted: #aaa;
+  --subtle: #888;
+  --surface: #1b1b1b;
+  --surface-raised: #222;
+  --surface-soft: #151515;
+  --accent: #888;
+  --accent-bright: #bbb;
+  --accent-dark: #555;
+  --green: #9aab9d;
+  --danger: #bd8585;
+  --line: #383838;
 }
 
 * { box-sizing: border-box; }
@@ -29,59 +26,50 @@ body {
   min-width: 320px;
   min-height: 100vh;
   margin: 0;
-  background:
-    radial-gradient(ellipse at 78% -12%, rgba(111, 94, 255, 0.13), transparent 34rem),
-    radial-gradient(ellipse at 8% 54%, rgba(43, 91, 118, 0.08), transparent 28rem),
-    #0b0d11;
+  background: #111;
 }
 
 button, input, textarea, select { font: inherit; }
-
 button { cursor: pointer; }
-
 button:disabled { cursor: not-allowed; }
-
 button, input, textarea, select { -webkit-tap-highlight-color: transparent; }
 
-:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 3px; }
-
-.page-shell { width: min(1280px, calc(100% - 56px)); margin: 0 auto; }
-
-.topbar {
-  position: relative;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  min-height: 82px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.025);
+:focus-visible {
+  outline: 2px solid #888;
+  outline-offset: 2px;
 }
 
-.brand { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 11px; color: var(--ink); text-decoration: none; }
+.page-shell {
+  width: min(1180px, calc(100% - 32px));
+  margin: 0 auto;
+}
 
-.brand-mark { display: grid; width: 36px; height: 36px; place-items: center; border-radius: 13px; background: linear-gradient(145deg, #a295ff, #6e5bea); color: #fff; font: 800 20px 'Manrope', sans-serif; box-shadow: 0 8px 24px rgba(116, 97, 240, 0.25); transform: rotate(-7deg); }
+.workspace {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+  padding: 16px 0;
+}
 
-.brand-name { font: 800 17px 'Manrope', sans-serif; letter-spacing: -0.6px; }
+.workspace-sidebar {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
 
-.topbar-caption { color: #606877; font-size: 10px; font-weight: 700; letter-spacing: 1.35px; }
-
-.connection-status { display: inline-flex; min-width: 0; align-items: center; gap: 9px; margin-left: auto; color: #9da5b2; font-size: 11px; font-weight: 600; }
-
-.connection-status > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.status-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #626a77; }
-
-.status-connected .status-dot { background: var(--green); box-shadow: 0 0 14px rgba(84, 214, 162, 0.55); }
-
-.status-connecting .status-dot, .status-authenticating .status-dot { background: #f0b763; box-shadow: 0 0 12px rgba(240, 183, 99, 0.4); }
-
-.status-error .status-dot, .status-auth-error .status-dot { background: var(--danger); box-shadow: 0 0 12px rgba(255, 119, 127, 0.4); }
-
-.workspace { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 20px; padding-top: 26px; }
-.workspace-sidebar { display: flex; min-width: 0; flex-direction: column; gap: 18px; }
-
-.card-eyebrow { color: #777f8d; font-size: 9px; font-weight: 800; letter-spacing: 1.35px; }
+.card-eyebrow {
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+}
 
 h1, h2, h3, p { margin-top: 0; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 760px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .workspace-sidebar { order: 1; }
+}

@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref } from 'vue'
 import AuthPanel from './components/AuthPanel.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import GroupsPanel from './components/GroupsPanel.vue'
+import OnlineUsersPanel from './components/OnlineUsersPanel.vue'
 import { isValidUuid } from './utils/uuid.js'
 
 const websocketUrl = (import.meta.env.VITE_WS_URL || '').trim()
@@ -21,6 +22,7 @@ const status = ref('disconnected')
 const socket = ref(null)
 const isRegistered = ref(false)
 const groupPanel = ref(null)
+const onlineUsersPanel = ref(null)
 const chatPanel = ref(null)
 let connectRequestId = null
 let createUserRequestId = null
@@ -155,6 +157,9 @@ function handleFileAvailable(payload) {
     sizeBytes: Number(payload.sizeBytes) || 0,
     contentType: payload.contentType || 'application/octet-stream',
     sender,
+    groupId: payload.deliveryMode === 'GROUP' ? payload.groupId : undefined,
+    groupName: payload.deliveryMode === 'GROUP' ? getGroupName(payload.groupId) : undefined,
+    isBroadcast: payload.deliveryMode === 'BROADCAST',
     content: typeof payload.caption === 'string' ? payload.caption : '',
     sentAt: payload.sentAt,
   })
@@ -187,6 +192,7 @@ function handleProtocolError(connection, payload, requestId) {
     historyLoading.value = pendingHistoryRequests.size > 0
   }
   groupPanel.value?.handleProtocolError(requestId, message)
+  onlineUsersPanel.value?.handleProtocolError(requestId, message)
 
   if (!isRegistered.value && status.value === 'authenticating') {
     socket.value = null
@@ -220,6 +226,8 @@ function handleServerMessage(connection, event) {
     handlePong(requestId, payload)
   } else if (type === 'NEW_MESSAGE' || type === 'GROUP_MESSAGE') {
     handleChatResponse(type, payload)
+  } else if (type === 'MESSAGE_SENT') {
+    chatPanel.value?.handleMessageSent(requestId, payload)
   } else if (type === 'FILE_AVAILABLE') {
     handleFileAvailable(payload)
   } else if (type === 'USER_CREATED' && requestId === createUserRequestId && status.value === 'authenticating') {
@@ -227,6 +235,8 @@ function handleServerMessage(connection, event) {
     sendConnectRequest(connection, username.value.trim(), password.value)
   } else if (type === 'MESSAGE_HISTORY') {
     handleHistoryResponse(requestId, payload)
+  } else if (type === 'ONLINE_USERS_FOUND') {
+    onlineUsersPanel.value?.handleProtocolMessage(type, payload, requestId)
   } else if (['GROUP_CREATED', 'GROUP_JOINED', 'GROUP_LEFT', 'GROUPS_FOUND'].includes(type)) {
     groupPanel.value?.handleProtocolMessage(type, payload, requestId)
   } else if (type === 'ERROR') {
@@ -325,9 +335,15 @@ function resetSession() {
   groups.value = []
   activeGroup.value = ''
   groupPanel.value?.resetSession()
+  onlineUsersPanel.value?.resetSession()
   historyTarget.value = null
   historyOffset.value = 0
   historyHasMore.value = false
+}
+
+/** Fills the direct-message recipient with the selected online user's ID. */
+function selectOnlineUser(userId) {
+  chatPanel.value?.setRecipientId(userId)
 }
 
 /** Attaches the protocol and lifecycle event handlers to a WebSocket. */
@@ -486,6 +502,12 @@ onUnmounted(() => {
           @submit="connect"
           @disconnect="disconnect"
           @change-auth-mode="setAuthMode"
+        />
+        <OnlineUsersPanel
+          ref="onlineUsersPanel"
+          :is-connected="isConnected"
+          :send-command="sendProtocolCommand"
+          @select-user="selectOnlineUser"
         />
         <GroupsPanel
           ref="groupPanel"
