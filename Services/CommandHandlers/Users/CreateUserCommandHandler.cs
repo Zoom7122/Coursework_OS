@@ -17,7 +17,7 @@ public sealed class CreateUserCommandHandler(
     public override string CommandType => "CREATE_USER";
 
     /// <summary>
-    /// Validates new credentials, stores a salted password hash, and confirms the username.
+    /// Validates new credentials, stores the account in memory, and confirms the username.
     /// </summary>
     protected override async Task HandleTypedAsync(
         WebSocket socket,

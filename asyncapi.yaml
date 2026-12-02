@@ -9,31 +9,20 @@ servers:
     host: localhost:5000
     pathname: /ws
     protocol: ws
-    description: Локальная точка WebSocket-подключения приложения. После WebSocket handshake команды передаются 
-      текстовыми JSON-сообщениями.
+    description: Локальная точка WebSocket-подключения приложения.
 channels:
   messaging:
     address: /ws
     servers:
       - $ref: '#/servers/local'
     description: |
-      Двунаправленное соединение для команд и уведомлений. Каждое сообщение —
-      один JSON-объект в текстовом WebSocket-сообщении; сервер собирает
-      фрагментированные WebSocket-сообщения перед разбором. Бинарные сообщения
-      не поддерживаются. Максимальный размер JSON-сообщения — 64 КиБ. Если сервер
-      не получает от клиента ни одного сообщения 45 секунд, он закрывает соединение.
+      Двунаправленное соединение для команд и уведомлений.
     messages:
       connect:
         name: CONNECT
         title: Подключение пользователя
         description: |
           Команда должна быть первой для регистрации WebSocket-соединения.
-          Проверяет username/password по существующим учётным записям. При успехе
-          сервер выдаёт временный userId для активного соединения и возвращает
-          CONNECT_ACK. Это не создаёт новую учётную запись. Пустое после обрезки
-          username, пустой password, неверные учётные данные и уже занятое имя
-          возвращают соответствующий ERROR; при неверных учётных данных сервер
-          после ответа закрывает соединение со статусом Policy Violation.
         payload:
           $ref: '#/components/schemas/ConnectRequest'
         examples:
@@ -50,11 +39,7 @@ channels:
         name: CREATE_USER
         title: Создание учётной записи
         description: |
-          Создаёт учётную запись в памяти процесса. Username обрезается по краям;
-          пустое имя или пароль отклоняются. Имена сравниваются с учётом регистра;
-          повторное имя возвращает USERNAME_TAKEN. Пароль хранится только в виде
-          солёного хеша. USER_CREATED подтверждает username, после чего клиент
-          выполняет CONNECT. Зарегистрированные учётные записи исчезают при перезапуске.
+          Создаёт учётную запись в памяти процесса.
         payload:
           $ref: '#/components/schemas/CreateUserRequest'
         examples:
@@ -71,12 +56,7 @@ channels:
         name: PING
         title: Проверка соединения
         description: |
-          После CONNECT проверяет активную сессию; успешный запрос получает
-          коррелированный PONG. Без CONNECT сервер возвращает NOT_CONNECTED.
-          Клиент Vue отправляет PING сразу после входа и затем каждые 15 секунд;
-          клиент закрывает соединение, если соответствующий PONG не приходит
-          за 10 секунд. Сервер закрывает соединение после 45 секунд без входящих
-          сообщений.
+          После CONNECT проверяет активную сессию, каждые 15 секунд;
         payload:
           $ref: '#/components/schemas/PingRequest'
         examples:
@@ -90,10 +70,7 @@ channels:
         name: DISCONNECT
         title: Отключение пользователя
         description: |
-          Закрывает зарегистрированную сессию с нормальным WebSocket close status,
-          удаляет активное подключение и не отправляет прикладное подтверждение.
-          При обычном разрыве WebSocket сервер также удаляет регистрацию. Если
-          соединение не зарегистрировано, сервер возвращает NOT_CONNECTED.
+          Закрывает зарегистрированную сессию с нормальным WebSocket close status.
         payload:
           $ref: '#/components/schemas/DisconnectRequest'
         examples:
@@ -107,15 +84,7 @@ channels:
         name: SEND_MESSAGE
         title: Отправка личного или широковещательного сообщения
         description: |
-          DIRECT доставляет сообщение активному соединению recipientId; BROADCAST
-          доставляет сообщение всем остальным активным соединениям. Для DIRECT
-          recipientId должен быть непустым UUID, для BROADCAST он обязателен и
-          равен null. Поддерживается только contentType TEXT. При успехе отдельного
-          отправитель получает коррелированный MESSAGE_SENT с messageId и именем
-          адресата (recipient равен null для BROADCAST). Адресат DIRECT или все
-          остальные активные соединения при BROADCAST получают NEW_MESSAGE с requestId null.
-          Неактивный DIRECT-получатель
-          приводит к USER_NOT_FOUND.
+          DIRECT доставляет сообщение активному соединению recipientId;
         payload:
           $ref: '#/components/schemas/SendMessageRequest'
         examples:
@@ -150,7 +119,8 @@ channels:
           (isPrivate: true) требуется непустой пароль; для открытой группы (isPrivate: false)
           password обязательно равен null. При отсутствующем или пустом пароле приватной группы
           сервер возвращает GROUP_PASSWORD_REQUIRED, при иных недопустимых данных — INVALID_PAYLOAD.
-          Сервер генерирует groupId, хранит имя, признак приватности и хеш пароля (если есть).
+          Сервер генерирует groupId, хранит имя, признак приватности и пароль приватной группы
+          в памяти как обычную строку (если он есть).
           Создатель сразу становится участником. GROUP_CREATED возвращает groupId, groupName и
           isPrivate, но не пароль.
         payload:
@@ -1220,7 +1190,7 @@ components:
           minLength: 1
     MessageRecipient:
       type: object
-      description: Получатель сообщения: временный userId активного соединения и имя пользователя.
+      description: Получатель сообщения временный userId активного соединения и имя пользователя.
       additionalProperties: false
       required:
         - userId

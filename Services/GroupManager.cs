@@ -15,7 +15,7 @@ public sealed class GroupManager
     /// </summary>
     public GroupSummary CreateGroup(string groupName, bool isPrivate, string? password, string creator)
     {
-        var passwordHash = isPrivate ? PasswordHashing.Hash(password!) : null;
+        var storedPassword = isPrivate ? password : null;
         lock (_groupsLock)
         {
             var groupId = CreateUniqueGroupId();
@@ -23,7 +23,7 @@ public sealed class GroupManager
                 groupId,
                 groupName,
                 isPrivate,
-                passwordHash,
+                storedPassword,
                 new HashSet<string>(StringComparer.Ordinal) { creator }));
             return new GroupSummary(groupId, groupName, isPrivate);
         }
@@ -68,41 +68,59 @@ public sealed class GroupManager
                 return false;
             }
 
-            if (!passwordSpecified)
+            if (!TryValidateJoinPassword(group, password, passwordSpecified, out errorCode, out error))
             {
-                errorCode = group.IsPrivate
-                    ? ProtocolErrorCodes.GroupPasswordRequired
-                    : ProtocolErrorCodes.InvalidPayload;
-                error = group.IsPrivate ? "Group password is required." : "Password must be present and null for a public group.";
-                return false;
-            }
-
-            if (group.IsPrivate && string.IsNullOrEmpty(password))
-            {
-                errorCode = ProtocolErrorCodes.GroupPasswordRequired;
-                error = "Group password is required.";
-                return false;
-            }
-
-            if (group.IsPrivate && !PasswordHashing.Verify(password!, group.PasswordHash))
-            {
-                errorCode = ProtocolErrorCodes.InvalidGroupPassword;
-                error = "Invalid group password.";
-                return false;
-            }
-
-            if (!group.IsPrivate && password is not null)
-            {
-                errorCode = ProtocolErrorCodes.InvalidPayload;
-                error = "Password must be null for a public group.";
                 return false;
             }
 
             group.Members.Add(username);
-            errorCode = string.Empty;
-            error = string.Empty;
             return true;
         }
+    }
+
+    /// <summary>
+    /// Validates whether a password matches the requirements for joining the specified group.
+    /// </summary>
+    private static bool TryValidateJoinPassword(
+        GroupRecord group,
+        string? password,
+        bool passwordSpecified,
+        out string errorCode,
+        out string error)
+    {
+        if (!passwordSpecified)
+        {
+            errorCode = group.IsPrivate
+                ? ProtocolErrorCodes.GroupPasswordRequired
+                : ProtocolErrorCodes.InvalidPayload;
+            error = group.IsPrivate ? "Group password is required." : "Password must be present and null for a public group.";
+            return false;
+        }
+
+        if (group.IsPrivate && string.IsNullOrEmpty(password))
+        {
+            errorCode = ProtocolErrorCodes.GroupPasswordRequired;
+            error = "Group password is required.";
+            return false;
+        }
+
+        if (group.IsPrivate && !string.Equals(password, group.Password, StringComparison.Ordinal))
+        {
+            errorCode = ProtocolErrorCodes.InvalidGroupPassword;
+            error = "Invalid group password.";
+            return false;
+        }
+
+        if (!group.IsPrivate && password is not null)
+        {
+            errorCode = ProtocolErrorCodes.InvalidPayload;
+            error = "Password must be null for a public group.";
+            return false;
+        }
+
+        errorCode = string.Empty;
+        error = string.Empty;
+        return true;
     }
 
     /// <summary>
@@ -195,6 +213,6 @@ public sealed class GroupManager
         Guid GroupId,
         string GroupName,
         bool IsPrivate,
-        string? PasswordHash,
+        string? Password,
         HashSet<string> Members);
 }

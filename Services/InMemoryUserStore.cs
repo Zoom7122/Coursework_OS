@@ -15,7 +15,7 @@ public sealed class InMemoryUserStore
     {
         foreach (var username in new[] { "vlad", "alisa", "bob", "max", "kate", "john" })
         {
-            _users.Add(username, PasswordHashing.Hash("123"));
+            _users.Add(username, "123");
         }
     }
 
@@ -24,13 +24,13 @@ public sealed class InMemoryUserStore
     /// </summary>
     public bool ValidateCredentials(string username, string password)
     {
-        string? passwordHash;
+        string? storedPassword;
         lock (_usersLock)
         {
-            _users.TryGetValue(username, out passwordHash);
+            _users.TryGetValue(username, out storedPassword);
         }
 
-        return PasswordHashing.Verify(password, passwordHash);
+        return string.Equals(password, storedPassword, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -41,13 +41,7 @@ public sealed class InMemoryUserStore
         lock (_usersLock)
         {
             if (_users.ContainsKey(username)) return false;
-        }
-
-        var passwordHash = PasswordHashing.Hash(password);
-        lock (_usersLock)
-        {
-            if (_users.ContainsKey(username)) return false;
-            _users.Add(username, passwordHash);
+            _users.Add(username, password);
             return true;
         }
     }
